@@ -13,9 +13,10 @@ PRODUCTION-AUDIT FIXES (this revision)
    stuck background call).
 2. Raw exception text is no longer returned (and therefore never
    spoken aloud by TTS) from search_web, get_news, get_weather,
-   play_youtube, play_spotify, or open_url. Every failure path now
-   logs the real exception via `logger.error(...)` and returns a
-   short, friendly, generic message instead. read_webpage()'s
+   play_youtube, play_spotify, or open_url. Failure paths log the
+   exception class without copying user queries, URLs, or provider
+   response details into logs, then return a short, generic message.
+   read_webpage()'s
    existing "Error: ..." prefix convention is unchanged, since
    gui_main.py's _h_summarize_url() specifically checks for that
    prefix to detect failure.
@@ -253,11 +254,54 @@ def _check_search_backend() -> Optional[str]:
 
 
 def _normalize_url(url: str) -> str:
-    """Ensures a URL has an http(s) scheme, defaulting to https://."""
+    """Adds https:// to a hostname, while preserving explicit schemes for validation."""
     url = url.strip()
-    if not url.startswith(("http://", "https://")):
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url):
+        return url
+    if re.match(r"^(?:[^\s/:?#]+:\d+|\[[^\]]+\]:\d+)(?:[/?#]|$)", url):
         return "https://" + url
-    return url
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", url):
+        return url
+    return "https://" + url
+
+
+def _url_syntax_reason(url: str) -> Optional[str]:
+    """Validate URL syntax without resolving its host (used by browser opening)."""
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+        return "URL contains control characters"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        parsed.port  # Validate malformed/out-of-range ports before the caller uses the URL.
+    except ValueError:
+        return "invalid URL"
+    if parsed.scheme.lower() not in ("http", "https"):
+        return "only http/https URLs are allowed"
+    if not hostname or any(char.isspace() or ord(char) < 0x20 for char in hostname):
+        return "URL has no valid hostname"
+    if parsed.username is not None or parsed.password is not None:
+        return "credentials in URLs are not allowed"
+    return None
+
+
+def _safe_url_for_display(url: str) -> str:
+    """Hide URL credentials, query values and fragments in logs and errors."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        if not hostname:
+            return "[invalid URL]"
+        if ":" in hostname:
+            hostname = f"[{hostname}]"
+        port = parsed.port
+        netloc = f"{hostname}:{port}" if port is not None else hostname
+        path = "/" if not parsed.path or parsed.path == "/" else "/[redacted]"
+        query = "[redacted]" if parsed.query else ""
+        return urllib.parse.urlunsplit(
+            (parsed.scheme, netloc, path, query, "")
+        )
+    except ValueError:
+        return "[invalid URL]"
 
 
 def _validate_max_results(max_results: int, name: str = "max_results") -> int:
@@ -299,17 +343,12 @@ def _validate_url_and_pin(url: str) -> "tuple[Optional[str], Optional[str]]":
     instead of triggering a second, independent DNS lookup
     (DNS-rebinding defense-in-depth).
     """
-    try:
-        parsed = urllib.parse.urlparse(url)
-        hostname = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        return "invalid URL", None
-
-    if parsed.scheme not in ("http", "https"):
-        return "only http/https URLs are allowed", None
-    if not hostname:
-        return "URL has no hostname", None
+    reason = _url_syntax_reason(url)
+    if reason:
+        return reason, None
+    parsed = urllib.parse.urlsplit(url)
+    hostname = parsed.hostname
+    port = parsed.port
 
     try:
         infos = socket.getaddrinfo(
@@ -317,7 +356,7 @@ def _validate_url_and_pin(url: str) -> "tuple[Optional[str], Optional[str]]":
             port or (443 if parsed.scheme == "https" else 80),
             type=socket.SOCK_STREAM,
         )
-    except (socket.gaierror, UnicodeError):
+    except (OSError, UnicodeError):
         return "hostname could not be resolved", None
     if not infos:
         return "hostname could not be resolved", None
@@ -462,7 +501,12 @@ def _retry(fn: "Callable[[], Any]", attempts: int = 2, delay: float = 1.0):
             return fn()
         except Exception as e:
             last_exc = e
-            logger.debug("_retry attempt %d/%d failed: %s", i + 1, attempts, e)
+            logger.debug(
+                "_retry attempt %d/%d failed (%s).",
+                i + 1,
+                attempts,
+                type(e).__name__,
+            )
             if i < attempts - 1:
                 jitter = random.uniform(0, delay * 0.3)
                 time.sleep(delay + jitter)
@@ -533,7 +577,7 @@ def _get_youtube_urls_ytdlp(query: str, max_results: int = 5) -> list[str]:
                 if url not in urls:
                     urls.append(url)
     except Exception as e:
-        logger.debug("yt-dlp search failed for %r: %s", query, e)
+        logger.debug("yt-dlp search failed (%s).", type(e).__name__)
         return []
 
     return urls
@@ -555,7 +599,7 @@ def _get_youtube_urls_scrape(query: str) -> list[str]:
         resp = _session.get(search_url, timeout=_YTDLP_SCRAPE_TIMEOUT_SECONDS)
         resp.raise_for_status()
     except requests.exceptions.RequestException as e:
-        logger.debug("YouTube fetch error: %s", e)
+        logger.debug("YouTube fetch failed (%s).", type(e).__name__)
         return []
 
     # Limit search window to avoid regex on full (potentially huge) HTML
@@ -635,12 +679,12 @@ def play_youtube(query: str, skip: int = 0) -> str:
 
     try:
         opened = webbrowser.open(url)
-        logger.debug("YouTube open (%s): %s", "ok" if opened else "warn", url)
+        logger.debug("YouTube open (%s).", "ok" if opened else "warn")
         if "/watch?v=" in url:
             return f"Playing {query} on YouTube."
         return f"Opening YouTube search results for {query}."
     except Exception as e:
-        logger.error("Failed to open YouTube for '%s': %s", query, e)
+        logger.error("Failed to open YouTube (%s).", type(e).__name__)
         return "Sorry, I couldn't open YouTube right now."
 
 
@@ -690,10 +734,10 @@ def play_spotify(query: str) -> str:
     try:
         opened = webbrowser.open(spotify_uri)
         if opened:
-            logger.debug("Spotify URI opened: %s", spotify_uri)
+            logger.debug("Spotify URI opened.")
             return f"Opening {query} in Spotify."
     except Exception as e:
-        logger.debug("Spotify URI scheme failed (app not installed?): %s", e)
+        logger.debug("Spotify URI scheme failed (%s).", type(e).__name__)
 
     encoded = urllib.parse.quote_plus(query)
     web_url = f"https://open.spotify.com/search/{encoded}"
@@ -701,13 +745,32 @@ def play_spotify(query: str) -> str:
         webbrowser.open(web_url)
         return f"Opening Spotify search for {query}."
     except Exception as e:
-        logger.error("Failed to open Spotify for '%s': %s", query, e)
+        logger.error("Failed to open Spotify (%s).", type(e).__name__)
         return "Sorry, I couldn't open Spotify right now."
 
 
 # ============================================================
 # WEB SEARCH
 # ============================================================
+
+def search_web_structured(query: str, max_results: int = 3) -> list[dict]:
+    """
+    Performs a general web search using DuckDuckGo and returns
+    structured result dicts containing 'title', 'href', and 'body'.
+    """
+    error = _check_search_backend()
+    if error or not query or not query.strip():
+        return []
+
+    max_results = _validate_max_results(max_results)
+    query = _clamp_text_length(query.strip(), _MAX_QUERY_LENGTH, "search query")
+    def _do_search():
+        with DDGS(timeout=_DDGS_TIMEOUT_SECONDS) as ddgs:
+            return list(ddgs.text(query, max_results=max_results))
+
+    results = _retry(_do_search, attempts=2, delay=1.0)
+    return results if isinstance(results, list) else []
+
 
 def search_web(query: str, max_results: int = 3) -> str:
     """
@@ -726,18 +789,11 @@ def search_web(query: str, max_results: int = 3) -> str:
     cache_key = f"search:{query.lower()}:{max_results}"
     cached = _cache_get(cache_key)
     if cached:
-        logger.debug("Web search cache hit for '%s'.", query)
+        logger.debug("Web search cache hit.")
         return cached
 
     try:
-        def _do_search():
-            # NEW: explicit timeout so a hung request can't tie up a
-            # worker thread indefinitely (see module docstring).
-            with DDGS(timeout=_DDGS_TIMEOUT_SECONDS) as ddgs:
-                return list(ddgs.text(query, max_results=max_results))
-
-        results = _retry(_do_search, attempts=2, delay=1.0)
-
+        results = search_web_structured(query, max_results=max_results)
         if not results:
             return f"No results found for '{query}'."
 
@@ -750,10 +806,10 @@ def search_web(query: str, max_results: int = 3) -> str:
 
         summary = guard_spoken(summary, "web_search")
         _cache_set(cache_key, summary)
-        logger.debug("Web search for '%s' returned %d results.", query, len(results))
+        logger.debug("Web search returned %d results.", len(results))
         return summary
     except Exception as e:
-        logger.error("Web search failed for '%s': %s", query, e)
+        logger.error("Web search failed (%s).", type(e).__name__)
         return _SEARCH_FALLBACK_MSG
 
 
@@ -801,7 +857,7 @@ def start_news_warmer(first_delay_s: float = 15.0, interval_s: float = 1500.0) -
                 _NEWS_PREFETCH_CACHE.pop("news:" + f"top news {date.today().isoformat()}".lower() + ":3", None)
                 get_news("")
             except Exception as exc:  # noqa: BLE001 -- best effort; the next real request fetches normally
-                logger.debug("news warmer: %s", exc)
+                logger.debug("news warmer failed (%s).", type(exc).__name__)
             time.sleep(max(60.0, interval_s))
 
     threading.Thread(target=_loop, daemon=True, name="news-warmer").start()
@@ -837,7 +893,7 @@ def get_news(topic: str = "", max_results: int = 3) -> str:
             try:
                 headlines = _news_google_rss("", max_results)
             except Exception as e:
-                logger.warning("Google News (top) failed: %s", e)
+                logger.warning("Google News (top) failed (%s).", type(e).__name__)
         if not headlines:
             try:
                 def _do_news():
@@ -851,7 +907,10 @@ def get_news(topic: str = "", max_results: int = 3) -> str:
                     for i, r in enumerate(results or [], start=1)
                 ]
             except Exception as e:
-                logger.warning("DuckDuckGo news failed (%s); trying Google News", e)
+                logger.warning(
+                    "DuckDuckGo news failed (%s); trying Google News.",
+                    type(e).__name__,
+                )
         if not headlines:
             headlines = _news_google_rss(topic, max_results)
 
@@ -866,7 +925,7 @@ def get_news(topic: str = "", max_results: int = 3) -> str:
         _NEWS_PREFETCH_CACHE[cache_key] = (summary, time.monotonic())
         return summary
     except Exception as e:
-        logger.error("Failed to fetch news for '%s': %s", query, e)
+        logger.error("Failed to fetch news (%s).", type(e).__name__)
         return _NEWS_FALLBACK_MSG
 
 
@@ -920,7 +979,7 @@ def _weather_open_meteo(location: str) -> "str | None":
             f"{round(cur['apparent_temperature'])}, humidity {round(cur['relative_humidity_2m'])} percent."
         )
     except Exception as exc:  # noqa: BLE001 -- a backup must never raise
-        logger.warning("Open-Meteo backup failed for '%s': %s", location, type(exc).__name__)
+        logger.warning("Open-Meteo backup failed (%s).", type(exc).__name__)
         return None
 
 
@@ -975,7 +1034,7 @@ def get_weather(location: str) -> str:
             return alt
         return "Weather lookup timed out. Please check your internet connection."
     except requests.exceptions.RequestException as e:
-        logger.error("Failed to fetch weather for '%s': %s", location, e)
+        logger.error("Failed to fetch weather (%s).", type(e).__name__)
         alt = _weather_open_meteo(location)
         if alt:
             _cache_set(cache_key, alt)
@@ -999,10 +1058,10 @@ def get_weather(location: str) -> str:
     )
     if looks_like_html:
         logger.error(
-            "Weather lookup for '%s' returned a non-plaintext/HTML response "
+            "Weather lookup returned a non-plaintext/HTML response "
             "(content-type=%r, response_len=%d) instead of the expected "
             "format=3 text; discarding instead of returning raw HTML.",
-            location, content_type, len(response.text),
+            content_type, len(response.text),
         )
         alt = _weather_open_meteo(location)
         if alt:
@@ -1055,16 +1114,17 @@ def read_webpage(url: str, max_chars: int = 4000) -> str:
     cache_key = f"page:{cache_url}:{max_chars}"
     cached = _cache_get(cache_key)
     if cached:
-        logger.debug("Page cache hit for '%s'.", url)
+        logger.debug("Page cache hit for %s.", _safe_url_for_display(url))
         from sara.core.security.untrusted import note_untrusted
 
         note_untrusted(cached, "web_page")
         return cached
 
     unsafe_reason, pinned_ip = _validate_url_and_pin(url)
+    display_url = _safe_url_for_display(url)
     if unsafe_reason:
-        logger.warning("read_webpage: blocked URL '%s' (%s).", url, unsafe_reason)
-        return f"Error: Refusing to fetch '{url}' ({unsafe_reason})."
+        logger.warning("read_webpage: blocked URL %s (%s).", display_url, unsafe_reason)
+        return f"Error: Refusing to fetch '{display_url}' ({unsafe_reason})."
 
     response = None
     pinned_session = None
@@ -1081,10 +1141,10 @@ def read_webpage(url: str, max_chars: int = 4000) -> str:
         if blocked:
             blocked_url, final_reason = blocked
             logger.warning(
-                "read_webpage: '%s' redirected to blocked URL '%s' (%s).",
-                url, blocked_url, final_reason,
+                "read_webpage: %s redirected to blocked URL %s (%s).",
+                display_url, _safe_url_for_display(blocked_url), final_reason,
             )
-            return f"Error: '{url}' redirected to a blocked address ({final_reason})."
+            return f"Error: '{display_url}' redirected to a blocked address ({final_reason})."
 
         response.raise_for_status()
 
@@ -1094,7 +1154,7 @@ def read_webpage(url: str, max_chars: int = 4000) -> str:
             if time.monotonic() > download_deadline:
                 logger.debug(
                     "read_webpage: total download deadline hit for '%s'; stopping.",
-                    url,
+                    display_url,
                 )
                 break
             if not chunk:
@@ -1103,16 +1163,18 @@ def read_webpage(url: str, max_chars: int = 4000) -> str:
             if len(raw_bytes) >= _MAX_PAGE_DOWNLOAD_BYTES:
                 logger.debug(
                     "read_webpage: hit %d-byte cap for '%s'; stopping download.",
-                    _MAX_PAGE_DOWNLOAD_BYTES, url,
+                    _MAX_PAGE_DOWNLOAD_BYTES, display_url,
                 )
                 break
 
         html_text = raw_bytes.decode(response.encoding or "utf-8", errors="replace")
     except requests.exceptions.Timeout:
-        return f"Error: Timed out fetching '{url}'."
+        return f"Error: Timed out fetching '{display_url}'."
     except requests.exceptions.RequestException as e:
-        logger.error("Failed to fetch '%s': %s", url, e)
-        return f"Error: Failed to fetch '{url}'."
+        logger.error(
+            "Failed to fetch %s (%s).", display_url, type(e).__name__
+        )
+        return f"Error: Failed to fetch '{display_url}'."
     finally:
         if response is not None:
             response.close()
@@ -1147,7 +1209,7 @@ def read_webpage(url: str, max_chars: int = 4000) -> str:
         text = " ".join(text.split())
 
         if not text:
-            return f"Error: Could not extract any readable content from '{url}'."
+            return f"Error: Could not extract any readable content from '{display_url}'."
 
         truncated = text[:max_chars]
         if len(text) > max_chars:
@@ -1157,12 +1219,16 @@ def read_webpage(url: str, max_chars: int = 4000) -> str:
 
         note_untrusted(truncated, "web_page")
         _cache_set(cache_key, truncated)
-        logger.debug("Extracted %d chars from '%s'.", len(truncated), url)
+        logger.debug("Extracted %d chars from %s.", len(truncated), display_url)
         return truncated
 
     except Exception as e:
-        logger.error("Failed to parse page content from '%s': %s", url, e)
-        return f"Error: Failed to parse page content from '{url}'."
+        logger.error(
+            "Failed to parse page content from %s (%s).",
+            display_url,
+            type(e).__name__,
+        )
+        return f"Error: Failed to parse page content from '{display_url}'."
 
 
 # ============================================================
@@ -1178,11 +1244,15 @@ def open_url(url: str) -> str:
         return "No URL was provided."
 
     url = _normalize_url(_clamp_text_length(url.strip(), _MAX_URL_LENGTH, "URL"))
+    reason = _url_syntax_reason(url)
+    if reason:
+        return f"I couldn't open that link: {reason}."
+    display_url = _safe_url_for_display(url)
 
     try:
         opened = webbrowser.open(url)
-        logger.debug("open_url (%s): %s", "ok" if opened else "warn", url)
-        return f"Opening {url} in your browser."
+        logger.debug("open_url (%s): %s", "ok" if opened else "warn", display_url)
+        return f"Opening {display_url} in your browser."
     except Exception as e:
-        logger.error("Failed to open URL '%s': %s", url, e)
+        logger.error("Failed to open URL %s (%s).", display_url, type(e).__name__)
         return "Sorry, I couldn't open that link right now."

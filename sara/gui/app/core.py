@@ -72,6 +72,12 @@ _MAX_QUEUED_COMMANDS = 3
 # Enter key repeat, a bouncing JS handler) is treated as one command.
 _DUPLICATE_WINDOW_SECONDS = 0.75
 
+# Rate limiting configuration: burst protection and sustained rate protection
+_RATE_LIMIT_BURST = 5
+_RATE_LIMIT_BURST_WINDOW_S = 3.0
+_RATE_LIMIT_SUSTAINED = 30
+_RATE_LIMIT_SUSTAINED_WINDOW_S = 60.0
+
 INDIAN_MUSIC_SEARCHES = [
     "latest Bollywood songs",
     "trending Hindi songs",
@@ -236,10 +242,13 @@ class ApiCoreMixin:
         self._cmd_queue: "queue.Queue" = queue.Queue(maxsize=_MAX_QUEUED_COMMANDS)
         self._cmd_thread = None
         self._cmd_thread_lock = threading.Lock()
+        self._command_closing = False
+        self._command_shutdown_sent = False
 
         # Double-submit suppression state, guarded by _cmd_thread_lock.
         self._last_cmd_text = ""
         self._last_cmd_ts = 0.0
+        self._cmd_rate_timestamps: list[float] = []
 
         # See _bind_instance_methods() below for why this is needed on
         # top of engine.py's class-level setattr loop.
@@ -483,12 +492,56 @@ class ApiCoreMixin:
         swallows everything) gets replaced on the next command.
         """
         with self._cmd_thread_lock:
+            if self._command_closing:
+                return False
             if self._cmd_thread is not None and self._cmd_thread.is_alive():
-                return
+                return True
             self._cmd_thread = threading.Thread(
                 target=self._command_loop, daemon=True, name="SaraCmdWorker"
             )
             self._cmd_thread.start()
+            return True
+
+    def _shutdown_command_worker(self, timeout: float = 3.0) -> bool:
+        """Reject new work, cancel the active turn and stop the sole queue consumer."""
+        with self._cmd_thread_lock:
+            self._command_closing = True
+            if not self._command_shutdown_sent:
+                while True:
+                    try:
+                        self._cmd_queue.get_nowait()
+                        self._cmd_queue.task_done()
+                    except queue.Empty:
+                        break
+                self._cmd_queue.put_nowait(None)
+                self._command_shutdown_sent = True
+            worker = self._cmd_thread
+
+        # A window close is also an explicit cancellation boundary. Clear a
+        # pending approval so it cannot be replayed after the UI is gone.
+        try:
+            TURN_STATE.cancel()
+            VOICE_SESSION_CANCEL.set()
+            pending = self.confirm_state.pop("pending", None)
+            if pending is not None:
+                from sara.core.security.guard import cancel_pending
+
+                cancel_pending(pending)
+        except Exception as e:
+            print(f"[command worker shutdown cancellation error] {type(e).__name__}")
+        try:
+            if hasattr(self.tts, "stop"):
+                self.tts.stop()
+        except Exception as e:
+            print(f"[command worker shutdown TTS error] {type(e).__name__}")
+
+        if worker is None or worker is threading.current_thread():
+            return True
+        worker.join(timeout=max(0.0, float(timeout)))
+        stopped = not worker.is_alive()
+        if not stopped:
+            print("[shutdown] typed-command worker did not stop before its timeout")
+        return stopped
 
     def _command_loop(self):
         """
@@ -509,6 +562,14 @@ class ApiCoreMixin:
                 self._cmd_queue.task_done()
 
     def _run_text_command(self, text):
+        # Serialize the transition from queued to active with shutdown. If
+        # shutdown wins this lock, a command already removed from the queue
+        # cannot begin a fresh, uncancelled turn afterwards.
+        with self._cmd_thread_lock:
+            if self._command_closing:
+                return
+            turn_gen, turn_cancel = TURN_STATE.begin()
+
         # v13: same as wake_now() -- a newly typed/sent command is a fresh
         # turn, so clear any Stop-latch from a previous reply first.
         # v14: this moved from send_text_command() into the worker. It must
@@ -521,8 +582,6 @@ class ApiCoreMixin:
         except Exception as e:
             print(f"[send_text_command clear_interrupt error] {e}")
 
-        # Cancellation: new generation + fresh cancel event for this command.
-        turn_gen, turn_cancel = TURN_STATE.begin()
         note_typed_activity()
         _t_begin("text", text=text)
 
@@ -630,32 +689,50 @@ class ApiCoreMixin:
         if not text:
             return {"ok": False, "reason": "empty"}
 
+        if not self._ensure_command_worker():
+            return {"ok": False, "reason": "closed"}
+
         now = time.time()
         with self._cmd_thread_lock:
+            if self._command_closing:
+                return {"ok": False, "reason": "closed"}
             if (
                 text == self._last_cmd_text
                 and (now - self._last_cmd_ts) < _DUPLICATE_WINDOW_SECONDS
             ):
                 # Double-click on Send / Enter repeat -- the user meant one
-                # command. Swallow it silently; the first copy is already
-                # queued and has already echoed to the transcript.
+                # command. The first copy is already queued.
                 return {"ok": False, "reason": "duplicate"}
+
+            # Rate limiting sliding-window check
+            self._cmd_rate_timestamps = [
+                ts for ts in self._cmd_rate_timestamps if (now - ts) < _RATE_LIMIT_SUSTAINED_WINDOW_S
+            ]
+            recent_burst = [
+                ts for ts in self._cmd_rate_timestamps if (now - ts) < _RATE_LIMIT_BURST_WINDOW_S
+            ]
+            if len(recent_burst) >= _RATE_LIMIT_BURST or len(self._cmd_rate_timestamps) >= _RATE_LIMIT_SUSTAINED:
+                _push(
+                    "transcript",
+                    "sara",
+                    "You're sending commands too quickly. Please pause a moment.",
+                )
+                return {"ok": False, "reason": "rate_limited", "message": "Too many requests. Please slow down."}
+            self._cmd_rate_timestamps.append(now)
+
             self._last_cmd_text = text
             self._last_cmd_ts = now
-
-        self._ensure_command_worker()
-
-        try:
-            self._cmd_queue.put_nowait(text)
-        except queue.Full:
-            # Bounded on purpose: rejecting is better than letting a stuck
-            # command pile up an unbounded backlog the user forgot about.
-            _push(
-                "transcript",
-                "sara",
-                "I'm still working on your previous request — give me a moment.",
-            )
-            return {"ok": False, "reason": "busy"}
+            try:
+                self._cmd_queue.put_nowait(text)
+            except queue.Full:
+                # Bounded on purpose: rejecting is better than letting a stuck
+                # command pile up an unbounded backlog the user forgot about.
+                _push(
+                    "transcript",
+                    "sara",
+                    "I'm still working on your previous request — give me a moment.",
+                )
+                return {"ok": False, "reason": "busy"}
 
         # Echo to the transcript only after the command is definitely
         # accepted, so a rejected one doesn't leave an orphan user bubble
@@ -675,21 +752,10 @@ class ApiCoreMixin:
         return {"ok": True}
 
     def close_window(self):
-        # Drop anything still queued and ask the worker to exit. Best-effort
-        # and non-blocking: close_window() can be called FROM the worker
-        # itself (session_control action == "exit"), so it must never join
-        # the worker thread. The thread is a daemon either way, so a command
-        # mid-flight can't keep the process alive.
-        try:
-            while True:
-                try:
-                    self._cmd_queue.get_nowait()
-                    self._cmd_queue.task_done()
-                except queue.Empty:
-                    break
-            self._cmd_queue.put_nowait(None)
-        except Exception as e:
-            print(f"[close_window queue drain error] {e}")
+        # Drop queued work and ask the worker to exit. Shutdown waits only
+        # for its bounded timeout, and never joins when called by the worker
+        # itself (session_control action == "exit").
+        self._shutdown_command_worker()
 
         for w in webview.windows:
             w.destroy()

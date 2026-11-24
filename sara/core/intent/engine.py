@@ -427,6 +427,8 @@ def _rebuild_routes() -> None:
         (name, compiled_list, _INTENT_GATES.get(name))
         for name, compiled_list in _COMPILED_PATTERNS
     )
+    if "_fuzzy_match_typo" in globals():
+        _fuzzy_match_typo.cache_clear()
 
 
 _rebuild_routes()
@@ -615,6 +617,14 @@ def _detect_intent_cached(text: str) -> Tuple[str, Optional[re.Match]]:
 _TYPO_WORD_RE = re.compile(r"[.,!?;:]+$")
 
 
+@lru_cache(maxsize=1024)
+def _fuzzy_match_typo(bare: str) -> Optional[str]:
+    match = difflib.get_close_matches(
+        bare, _TRIGGER_VOCAB, n=1, cutoff=_TYPO_CUTOFF
+    )
+    return match[0] if match else None
+
+
 def _correct_typos(text: str) -> str:
     """
     Best-effort single-word typo/homophone correction against
@@ -660,11 +670,9 @@ def _correct_typos(text: str) -> str:
         if len(bare) < _TYPO_MIN_WORD_LEN or bare in _TRIGGER_VOCAB or bare in _TYPO_PROTECTED:
             out.append(w)
             continue
-        match = difflib.get_close_matches(
-            bare, _TRIGGER_VOCAB, n=1, cutoff=_TYPO_CUTOFF
-        )
-        if match:
-            out.append(match[0])
+        matched_typo = _fuzzy_match_typo(bare)
+        if matched_typo:
+            out.append(matched_typo)
             changed = True
         else:
             out.append(w)
@@ -987,5 +995,10 @@ def _detect_intent_unguarded(text: str) -> Tuple[str, Optional[re.Match]]:
 # Convenience passthroughs for tests/tools — do not affect matching
 # behavior. cache_clear() resets memoized state; cache_info() reports
 # hits/misses/maxsize/currsize for observability.
-detect_intent.cache_clear = _detect_intent_cached.cache_clear
+def _clear_all_intent_caches() -> None:
+    _detect_intent_cached.cache_clear()
+    _fuzzy_match_typo.cache_clear()
+
+
+detect_intent.cache_clear = _clear_all_intent_caches
 detect_intent.cache_info = _detect_intent_cached.cache_info

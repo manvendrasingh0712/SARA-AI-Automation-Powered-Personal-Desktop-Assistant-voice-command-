@@ -1,7 +1,7 @@
 # ==========================================
 # SARA AI shared runtime requirements
 # ==========================================
-# Python 3.11 / Windows x64 runtime dependencies shared by the CPU profile.
+# Python 3.11.5+ / Windows x64 runtime dependencies shared by the CPU profile.
 # Install the reproducible CPU profile with requirements-cpu.lock.txt.
 # ONNX Runtime is selected by the CPU profile. No CUDA/NVIDIA packages are
 # part of this shared runtime set.
@@ -52,10 +52,10 @@
 # Audio / TTS / STT
 PyAudio==0.2.14
 sounddevice==0.4.6
-webrtcvad-wheels==2.0.14
-setuptools<82  # webrtcvad imports pkg_resources at runtime; setuptools>=82.0.0
-               # removed pkg_resources entirely (see pypa/setuptools#5174),
-               # which silently disables VAD without this upper-bound pin.
+webrtcvad-wheels==2.0.14.post1
+# A fresh Windows venv seeds an older setuptools; keep the seeded installer
+# tooling patched in every supported runtime profile.
+setuptools>=84.1.0
 aec-audio-processing==1.0.1
 soundcard>=0.4.3        # system-audio loopback for the echo canceller (YouTube/Spotify removal)
 kokoro-onnx==0.5.0
@@ -84,6 +84,9 @@ google-genai==1.23.0
 # Web tools
 requests==2.33.0
 beautifulsoup4==4.12.3
+# BeautifulSoup's selector dependency; require releases patched for
+# CVE-2026-126190, CVE-2026-126193 and CVE-2026-126191.
+soupsieve>=4.1.1
 duckduckgo_search==5.3.1  # Legacy-fallback, used only if the ddgs import below fails
 ddgs==9.14.4
 yt-dlp==2026.7.4  # Reliable YouTube video lookup for play_youtube (replaces HTML-scrape as primary path; scrape kept as fallback)

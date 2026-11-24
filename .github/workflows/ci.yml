@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.11"
+  PYTHON_VERSION: "3.11.9"
 
 jobs:
   lint:
@@ -39,8 +39,20 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.lock.txt
 
+      - name: Pin and verify bootstrap pip
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip==26.3
+          python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+
+      - name: Validate dependency lock hash coverage
+        run: python scripts/pin_lock_hashes.py --check requirements-cpu.lock.txt requirements-build.lock.txt requirements-dev.lock.txt
+
       - name: Install locked development dependencies
-        run: python -m pip install -r requirements-dev.lock.txt
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+
+      - name: Verify installed dependencies
+        run: python -m pip check
 
       - name: Run Pyflakes on tracked project sources and tests
         shell: bash
@@ -54,10 +66,7 @@ jobs:
           set -euo pipefail
           for lockfile in requirements-cpu.lock.txt requirements-dev.lock.txt requirements-build.lock.txt; do
             echo "::group::pip-audit $lockfile"
-            # These two narrow exceptions are reviewed in docs/SECURITY_EXCEPTIONS.md.
-            python -m pip_audit -r "$lockfile" \
-              --ignore-vuln PYSEC-2026-3447 \
-              --ignore-vuln GHSA-xmj3-9gf7-h52w
+            python -m pip_audit -r "$lockfile"
             echo "::endgroup::"
           done
 
@@ -78,8 +87,20 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.lock.txt
 
+      - name: Pin and verify bootstrap pip
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip==26.3
+          python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+
+      - name: Validate dependency lock hash coverage
+        run: python scripts/pin_lock_hashes.py --check requirements-cpu.lock.txt requirements-build.lock.txt requirements-dev.lock.txt
+
       - name: Install locked development dependencies
-        run: python -m pip install -r requirements-dev.lock.txt
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+
+      - name: Verify installed dependencies
+        run: python -m pip check
 
       - name: Run tests with coverage
         shell: bash
@@ -164,8 +185,20 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.lock.txt
 
+      - name: Pin and verify bootstrap pip
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip==26.3
+          python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+
+      - name: Validate dependency lock hash coverage
+        run: python scripts/pin_lock_hashes.py --check requirements-cpu.lock.txt requirements-build.lock.txt requirements-dev.lock.txt
+
       - name: Install locked development dependencies
-        run: python -m pip install -r requirements-dev.lock.txt
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+
+      - name: Verify installed dependencies
+        run: python -m pip check
 
       - name: Run mypy
         shell: bash
@@ -189,8 +222,20 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-cpu.lock.txt
 
+      - name: Pin and verify bootstrap pip
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip==26.3
+          python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+
+      - name: Validate dependency lock hash coverage
+        run: python scripts/pin_lock_hashes.py --check requirements-cpu.lock.txt requirements-build.lock.txt requirements-dev.lock.txt
+
       - name: Install locked CPU dependencies
-        run: python -m pip install -r requirements-cpu.lock.txt
+        run: python -m pip install --require-hashes -r requirements-cpu.lock.txt
+
+      - name: Verify installed dependencies
+        run: python -m pip check
 
       - name: Router benchmark vs baseline
         shell: bash
@@ -229,6 +274,12 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
           cache-dependency-path: requirements-dev.lock.txt
+
+      - name: Pin and verify bootstrap pip
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip==26.3
+          python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
 
       - name: No credentials in tracked files
         run: python scripts/check_no_secrets.py

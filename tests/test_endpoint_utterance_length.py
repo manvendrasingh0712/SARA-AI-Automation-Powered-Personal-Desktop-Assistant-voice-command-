@@ -116,7 +116,10 @@ def _make_stt():
     stt._barge_in_handoff = []
     stt._vad, stt._pre_buf, stt._silence_gate = _FakeVAD(), _RealisticPre(), _FakeGate()
     stt._ring = _FakeRing(stt, [VOICE] * N_SPEECH)
-    stt._spawn_preview_transcribe = lambda snapshot, cb, gen: cb("open chrome")
+    def _spawn_preview_transcribe(snapshot, cb, gen, *, cancel_event=None):
+        cb("open chrome")
+
+    stt._spawn_preview_transcribe = _spawn_preview_transcribe
     return stt
 
 

@@ -85,11 +85,33 @@ def _h_web_search(match, ctx):
     _ack(ctx)
     ctx["ui_update"]("status", "thinking")
     query = match.group(1)
+
+    def _search_and_record():
+        items = web_tools.search_web_structured(query, max_results=3)
+        state = ctx.get("context_state")
+        if items and isinstance(state, dict):
+            try:
+                from sara.core.conversation.context import get_context_manager
+                mgr = get_context_manager(state, sync_legacy_entities=False)
+                ref_ids = []
+                for r in items:
+                    url = r.get("href") or ""
+                    title = r.get("title") or "result"
+                    label = f"{title} -- {url}" if url else title
+                    ref = mgr.remember_entity("web_result", label, source="web_search")
+                    if ref:
+                        ref_ids.append(ref.reference_id)
+                if ref_ids:
+                    mgr.remember_reference_set("search_results", ref_ids)
+            except Exception:
+                pass
+        return web_tools.search_web(query)
+
     return _quick(
         ctx,
         _run_activity(
             ctx, "search", "Searching the web", "Search complete", "Search failed",
-            lambda: _call_with_timeout(web_tools.search_web, query, ctx=ctx),
+            lambda: _call_with_timeout(_search_and_record, ctx=ctx),
         ),
     )
 

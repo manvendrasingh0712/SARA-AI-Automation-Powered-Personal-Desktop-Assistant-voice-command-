@@ -140,6 +140,8 @@ def describe_group(g: dict, hinglish: bool) -> str:
         phrase = f"ran into a problem with {g['name'].replace('_', ' ')}"
     elif g["outcome"] == "skipped":
         phrase = f"looked at {g['name'].replace('_', ' ')}"
+    elif g["outcome"] == "unknown":
+        phrase = f"attempted {g['name'].replace('_', ' ')} but couldn't verify completion"
     if g["count"] > 1:
         phrase += f" {g['count']} baar" if hinglish else f" {g['count']} times"
     return phrase

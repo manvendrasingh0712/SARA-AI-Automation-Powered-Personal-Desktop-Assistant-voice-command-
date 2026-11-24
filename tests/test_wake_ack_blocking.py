@@ -136,6 +136,9 @@ def test_ttsworker_speak_blocking_semantics() -> None:
     worker = TTSWorker.__new__(TTSWorker)  # no __init__: avoid audio/db setup
     worker._q = __import__("queue").PriorityQueue()
     worker._seq = iter(range(1000))
+    # __init__ normally creates this stop event; initialize the state used by
+    # speak() while keeping its queue under test control (no worker thread).
+    worker._stop = threading.Event()
     worker._epoch = 0
     worker._epoch_lock = threading.Lock()
 

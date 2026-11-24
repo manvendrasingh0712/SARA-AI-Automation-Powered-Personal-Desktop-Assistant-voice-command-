@@ -4533,13 +4533,15 @@
     sessionsBox.innerHTML = list.map(function (s) {
       const name = s.app_name || 'App';
       const label = name + (s.title ? ' · ' + s.title : '');
-      const id = String(s.app_id).replace(/"/g, '&quot;');
+      const safeName = SARA.escapeHtml(name);
+      const safeLabel = SARA.escapeHtml(label);
+      const id = SARA.escapeHtml(String(s.app_id || ''));
       const muted = mutedIds.has(s.app_id);
       return '<div class="session-chip' + (s.current ? ' active' : '') + (s.playing ? ' playing' : '') +
-        '" data-app-id="' + id + '" title="' + label.replace(/"/g, '&quot;') + '">' +
-        '<span class="chip-name">' + name + '</span>' +
+        '" data-app-id="' + id + '" title="' + safeLabel + '">' +
+        '<span class="chip-name">' + safeName + '</span>' +
         '<button class="chip-mute' + (muted ? ' muted' : '') + '" data-app-id="' + id +
-        '" aria-label="Mute this app" title="' + (muted ? 'Unmute' : 'Mute') + ' ' + name + '">' +
+        '" aria-label="Mute this app" title="' + (muted ? 'Unmute' : 'Mute') + ' ' + safeName + '">' +
         (muted ? MUTE_ICON_OFF : MUTE_ICON) + '</button></div>';
     }).join('');
   }

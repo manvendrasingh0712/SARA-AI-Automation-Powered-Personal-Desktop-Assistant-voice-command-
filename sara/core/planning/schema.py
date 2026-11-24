@@ -78,6 +78,8 @@ class StepStatus(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+    UNVERIFIED = "unverified"
 
 
 @dataclass(frozen=True)

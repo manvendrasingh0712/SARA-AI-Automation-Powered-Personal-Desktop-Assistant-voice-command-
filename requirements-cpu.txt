@@ -1,3 +1,3 @@
-# CPU ONNX Runtime profile (Python 3.11 / Windows x64).
+# CPU ONNX Runtime profile (Python 3.11.5+ / Windows x64).
 # Use requirements-cpu.lock.txt for reproducible installs.
 onnxruntime==1.21.0

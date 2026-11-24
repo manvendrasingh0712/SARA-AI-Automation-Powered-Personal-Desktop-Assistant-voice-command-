@@ -373,11 +373,30 @@ def _h_find_file(match, ctx):
     # tracking above -- remember the searched-for file so a later turn
     # has something to resolve a "that file" style reference against.
     _remember_entity(ctx, "last_file", file_query)
+
+    def _find_and_record():
+        found, _ = system_tools.find_files_matching(file_query)
+        state = ctx.get("context_state")
+        if found and isinstance(state, dict):
+            try:
+                from sara.core.conversation.context import get_context_manager
+                mgr = get_context_manager(state, sync_legacy_entities=False)
+                ref_ids = []
+                for p in found:
+                    ref = mgr.remember_entity("file_path", p, source="find_file")
+                    if ref:
+                        ref_ids.append(ref.reference_id)
+                if ref_ids:
+                    mgr.remember_reference_set("file_results", ref_ids)
+            except Exception:
+                pass
+        return system_tools.find_file(file_query)
+
     return _quick(
         ctx,
         _run_activity(
             ctx, "file", "Searching files", "File found", "Couldn't find that file",
-            lambda: _call_with_timeout(system_tools.find_file, file_query, tool_name="find_file"),
+            lambda: _call_with_timeout(_find_and_record, tool_name="find_file"),
         ),
     )
 

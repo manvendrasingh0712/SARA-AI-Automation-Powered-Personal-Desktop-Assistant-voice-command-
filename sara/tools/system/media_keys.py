@@ -5,16 +5,26 @@ OS-level media-key shortcuts (play/pause/next/prev/stop).
 from ._shared import _send_keys
 
 import logging
-import re
 import platform
-
-
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from config import Config
 
 logger = logging.getLogger(__name__)
 
 _IS_WINDOWS = platform.system() == "Windows"
+_MEDIA_POOL_LOCK = threading.Lock()
+_media_pool: ThreadPoolExecutor | None = None
+
+
+def _run_in_media_pool(fn, timeout: float = 3.0):
+    global _media_pool
+    with _MEDIA_POOL_LOCK:
+        if _media_pool is None:
+            _media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sara-media")
+    return _media_pool.submit(fn).result(timeout=timeout)
 
 # PRODUCTION-AUDIT FIX: previously computed as os.path.join(os.getcwd(),
 # "sara_notes.txt"), which meant launching the app from a different
@@ -128,6 +138,103 @@ def _session_control(action: str):
             return pool.submit(_run).result(timeout=3.0)
     except Exception as e:  # winsdk missing, no session, timeout ...
         logger.debug(f"media session control unavailable: {e}")
+        return None
+
+
+def set_current_media_playback_state(action: str):
+    """Set pause/resume through the active Windows session and verify read-back.
+
+    Returns ``None`` when a controllable session/API is unavailable, otherwise
+    a mapping containing before/after state and whether the requested state was
+    confirmed. It never falls back to a blind play/pause key.
+    """
+    if not _IS_WINDOWS or action not in {"pause", "resume"}:
+        return None
+
+    def _run():
+        import asyncio
+        from winsdk.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+        )
+
+        async def _go():
+            manager = await MediaManager.request_async()
+            session = manager.get_current_session()
+            if session is None:
+                return None
+
+            def playback_state():
+                status = int(session.get_playback_info().playback_status)
+                return {4: "playing", 5: "paused"}.get(status, "unknown")
+
+            before = playback_state()
+            desired = "paused" if action == "pause" else "playing"
+            if before == desired:
+                return {"before": before, "after": before, "verified": True, "changed": False}
+            if before == "unknown":
+                return {"before": before, "after": before, "verified": False, "changed": False}
+
+            accepted = await (session.try_pause_async() if action == "pause" else session.try_play_async())
+            if not accepted:
+                return {"before": before, "after": playback_state(), "verified": False, "changed": False}
+            # Media-session status updates asynchronously; poll only briefly and
+            # never treat command acceptance alone as completion evidence.
+            after = playback_state()
+            for _ in range(4):
+                if after == desired:
+                    break
+                await asyncio.sleep(0.05)
+                after = playback_state()
+            return {"before": before, "after": after, "verified": after == desired, "changed": after == desired and before != after}
+
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(_go())
+        finally:
+            loop.close()
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_run).result(timeout=3.0)
+    except Exception as exc:
+        logger.debug("verified media session control unavailable: %s", type(exc).__name__)
+        return None
+
+
+def get_current_media_playback_state():
+    """Return the active Windows media session's playing/paused state, if readable."""
+    if not _IS_WINDOWS:
+        return None
+
+    def _run():
+        import asyncio
+        from winsdk.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+        )
+
+        async def _read():
+            manager = await MediaManager.request_async()
+            session = manager.get_current_session()
+            if session is None:
+                return None
+            status = int(session.get_playback_info().playback_status)
+            return {4: "playing", 5: "paused"}.get(status)
+
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(_read())
+        finally:
+            loop.close()
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_run).result(timeout=3.0)
+    except Exception as exc:
+        logger.debug("media session state unavailable: %s", type(exc).__name__)
         return None
 
 

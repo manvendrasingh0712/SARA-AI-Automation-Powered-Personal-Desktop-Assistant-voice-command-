@@ -2,6 +2,8 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 from unittest import mock
 
@@ -50,6 +52,18 @@ class CalendarAuthTests(unittest.TestCase):
             self.assertIsNotNone(calendar.get_calendar_service(allow_interactive_auth=True))
 
         flow.run_local_server.assert_called_once_with(port=0)
+
+    def test_oauth_failure_does_not_print_provider_exception_details(self):
+        marker = "oauth-secret-response-marker"
+        flow_factory = mock.Mock()
+        flow_factory.from_client_secrets_file.side_effect = RuntimeError(marker)
+        output = StringIO()
+
+        with mock.patch.object(calendar, "InstalledAppFlow", flow_factory), redirect_stdout(output):
+            self.assertIsNone(calendar.get_calendar_service(allow_interactive_auth=True))
+
+        self.assertNotIn(marker, output.getvalue())
+        self.assertIn("RuntimeError", output.getvalue())
 
 
 if __name__ == "__main__":

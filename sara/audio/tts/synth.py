@@ -147,7 +147,7 @@ def _synth_kokoro(
             )
         if samples is None or len(samples) == 0:
             if getattr(Config, "DEBUG_MODE", False):
-                print(f'[TTS] kokoro returned empty audio for: "{text[:50]}"')
+                print("[TTS] synthesis returned empty audio")
             return None
 
         arr = np.asarray(samples, dtype=np.float32)
@@ -168,7 +168,7 @@ def _synth_kokoro(
         return result
     except Exception as e:
         if getattr(Config, "DEBUG_MODE", False):
-            print(f"[TTS] kokoro synth error: {e}")
+            print(f"[TTS] kokoro synth failed ({type(e).__name__})")
         return None
 
 

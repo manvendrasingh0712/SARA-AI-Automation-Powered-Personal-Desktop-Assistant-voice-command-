@@ -157,6 +157,13 @@ def _locate_files(name: str):
     return found, timed_out
 
 
+def find_files_matching(name: str) -> tuple[list[str], bool]:
+    """Returns (found_paths, timed_out) for a given filename search."""
+    if not name or not name.strip():
+        return [], False
+    return _locate_files(name.strip().lower())
+
+
 def find_file(name: str) -> str:
     """
     Searches common user directories for a file with the given name.

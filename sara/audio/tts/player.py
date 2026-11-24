@@ -7,6 +7,7 @@ from __future__ import annotations
 from .synth import _apply_volume
 
 
+import logging
 import os
 import queue
 import re
@@ -18,6 +19,8 @@ import numpy as np
 
 from config import Config
 from sara.core.diag import swallowed
+
+logger = logging.getLogger("sara.core_logic")
 
 try:
     import sounddevice as sd

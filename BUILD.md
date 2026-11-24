@@ -7,17 +7,23 @@ from a checkout that omits `sara_ai.spec`, `packaging_hooks/`, or
 
 ## Requirements
 
-- Windows x64 and Python 3.11.
+- Windows x64 and Python 3.11.5 or newer, within the Python 3.11 line.
+  Python 3.11.0–3.11.4 and Python 3.12+ are unsupported.
+- Python 3.11.9+ is the verified environment baseline for the pinned profiles.
 - Install the locked CPU runtime and build dependencies in a clean environment:
 
 ```powershell
+py -3.11 -c "import sys; assert (3, 11, 5) <= sys.version_info[:3] < (3, 12), f'SARA AI requires Python >=3.11.5,<3.12; found {sys.version.split()[0]}'"
 py -3.11 -m venv .venv-build
-.\.venv-build\Scripts\Activate.ps1
-python -m pip install -r requirements-build.lock.txt
-python -m pip check
+$python = Join-Path $PWD ".venv-build\Scripts\python.exe"
+& $python -c "import sys; assert (3, 11, 9) <= sys.version_info[:3] < (3, 12), f'Use Python 3.11.9+ for the verified build profile; found {sys.version.split()[0]}'"
+& $python -m pip install --upgrade pip==26.3
+& $python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+& $python -m pip install --require-hashes -r requirements-build.lock.txt
+& $python -m pip check
 ```
 
-`requirements-build.lock.txt` is the complete Python 3.11 Windows CPU runtime
+`requirements-build.lock.txt` is the complete Python 3.11.5+ Windows CPU runtime
 plus PyInstaller build profile. `requirements-cpu.lock.txt` is the runtime-only
 profile. The GPU profile is currently unsupported: Kokoro, faster-whisper and
 OpenWakeWord require the `onnxruntime` distribution, while the GPU wheel is
@@ -25,20 +31,40 @@ published as `onnxruntime-gpu`. pip installs both into the same package path;
 installing only the GPU wheel leaves declared dependencies unsatisfied. Do not
 combine `requirements-gpu.txt` with the runtime requirements.
 
-The locks pin the complete resolved package versions. To update them, review
-the direct requirement changes, then in a disposable Python 3.11 Windows
+The locks pin every resolved package version and include SHA-256 digests for
+the published wheels and source archives for each release. pip enforces those
+digests during installation with `--require-hashes`. To update them, review
+the direct requirement changes, then in a disposable Python 3.11.5+ Windows
 environment install the pinned lock generator and run:
 
 ```powershell
-python -m pip install -r requirements-lock-tools.txt
-pip-compile --resolver=backtracking --allow-unsafe --output-file=requirements-cpu.lock.txt requirements.txt requirements-cpu.txt
-pip-compile --resolver=backtracking --allow-unsafe --output-file=requirements-build.lock.txt requirements.txt requirements-cpu.txt requirements-build.txt
-pip-compile --resolver=backtracking --allow-unsafe --output-file=requirements-dev.lock.txt requirements.txt requirements-cpu.txt requirements-dev.txt
+py -3.11 -m venv .venv-lock-tools
+$lockPython = Join-Path $PWD ".venv-lock-tools\Scripts\python.exe"
+& $lockPython -c "import sys; assert (3, 11, 9) <= sys.version_info[:3] < (3, 12), f'Use Python 3.11.9+; found {sys.version.split()[0]}'"
+& $lockPython -m pip install --upgrade pip==26.3
+& $lockPython -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+& $lockPython -m pip install -r requirements-lock-tools.txt
+& $lockPython -m pip check
+& $lockPython -m piptools compile --resolver=backtracking --allow-unsafe --upgrade-package soupsieve --upgrade-package setuptools --upgrade-package webrtcvad-wheels --output-file=requirements-cpu.lock.txt requirements.txt requirements-cpu.txt
+& $lockPython -m piptools compile --resolver=backtracking --allow-unsafe --upgrade-package soupsieve --upgrade-package setuptools --upgrade-package webrtcvad-wheels --output-file=requirements-build.lock.txt requirements.txt requirements-cpu.txt requirements-build.txt
+& $lockPython -m piptools compile --resolver=backtracking --allow-unsafe --upgrade-package soupsieve --upgrade-package setuptools --upgrade-package webrtcvad-wheels --output-file=requirements-dev.lock.txt requirements.txt requirements-cpu.txt requirements-dev.txt
+& $lockPython scripts/pin_lock_hashes.py requirements-cpu.lock.txt requirements-build.lock.txt requirements-dev.lock.txt
 ```
 
-Review lock diffs and validate each profile with `python -m pip check` before
-releasing. Never install both CPU and GPU ONNX Runtime distributions in one
-environment.
+The hash helper uses only the release SHA-256 digests published by the PyPI
+JSON API; it fails closed if a pinned release or digest is unavailable. Its
+hash list covers the release's published wheels and source archives across
+platforms, while pip selects the compatible Windows/Python artifact and
+verifies that artifact against the list. Review package-version diffs and run
+fresh `pip install --require-hashes`, `pip check`, and `pip-audit` for each
+profile before releasing. Never install both CPU and GPU ONNX Runtime
+distributions in one environment.
+
+`pip==26.3` is bootstrap/build tooling, not an application runtime dependency.
+The development lock also selects it through its audit tooling. CI and the
+setup instructions pin and verify it before installing any project lock, so a
+fresh venv cannot silently retain the pip 24.0 seeded by ensurepip. The app's
+Python support policy remains Python 3.11.5+ within the 3.11 line.
 
 ## Check and build
 

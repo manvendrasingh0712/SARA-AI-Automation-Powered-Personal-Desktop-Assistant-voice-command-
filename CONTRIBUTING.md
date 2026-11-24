@@ -22,16 +22,32 @@ tradeoff.
 
 ## Development setup
 
-```bash
-git clone https://github.com/<your-username>/sara-ai.git
-cd sara-ai
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env
+Use 64-bit Python 3.11.5 or newer within the 3.11 line. Python 3.11.0–3.11.4
+and Python 3.12+ are unsupported. Check the selected interpreter before
+creating the environment:
+
+```powershell
+py -3.11 -c "import sys; assert (3, 11, 5) <= sys.version_info[:3] < (3, 12), f'SARA AI requires Python >=3.11.5,<3.12; found {sys.version.split()[0]}'"
+git clone https://github.com/manvendrasingh0712/SARA-AI-Automation-Powered-Personal-Desktop-Assistant-voice-command-.git
+cd SARA-AI-Automation-Powered-Personal-Desktop-Assistant-voice-command-
+py -3.11 -m venv .venv-dev
+.\.venv-dev\Scripts\Activate.ps1
+python -m pip install --upgrade pip==26.3
+python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+python -m pip install --require-hashes -r requirements-dev.lock.txt
+python -m pip check
 ```
 
-See the main [README](./README.md) for full setup, and
+Python 3.11.9+ is the verified dependency-environment baseline for these
+commands; the application support policy remains Python 3.11.5+ within the
+3.11 line. Pin and verify pip before installing a project lock because a new
+Windows venv can inherit pip 24.0 from ensurepip. pip is bootstrap tooling, not
+an application runtime dependency.
+
+The development lock includes the supported Windows CPU runtime and the
+test/static-check tools. Follow the main [README](./README.md) to configure
+local settings and external services; do not add credentials to source
+control. See
 [BUILD.md](./BUILD.md) if you're working on the PyInstaller packaging.
 
 ## Project structure
@@ -56,8 +72,7 @@ growing an existing one back into a monolith.
 - Keep functions/files scoped to one concern — the existing package
   split (e.g. `sara/audio/tts/`, `sara/tools/system/`) is the pattern to
   follow for new code, not a one-off restructure
-- Prefer explicit, readable code over cleverness; this project has a
-  history of production bugs traced to overly-terse one-liners (see
-  `CHANGELOG.md` for examples) — favor clarity
-- New environment-configurable behavior goes through `config.py` and
-  gets documented in `.env.example`, not hardcoded
+- Prefer explicit, readable code over cleverness; favor clarity so that
+  behavior and failure paths are easy to review
+- New environment-configurable behavior goes through `config.py` and is
+  documented in the setup/configuration guide, not hardcoded

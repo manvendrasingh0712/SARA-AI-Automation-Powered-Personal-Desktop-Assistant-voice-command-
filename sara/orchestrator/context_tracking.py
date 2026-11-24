@@ -13,6 +13,7 @@ from sara.tools import web as web_tools
 
 from .network_utils import _call_with_timeout
 from .command_helpers import _quick, _ack, _run_activity
+from sara.core.conversation.context import get_context_manager
 
 # ── Context Follow-ups ("what about jaipur?" / "aur dilli ka?") ────────
 # ctx["context_state"] is a plain dict, created once per run in
@@ -68,11 +69,20 @@ def _remember_entity(ctx, slot_name: str, value: str, followup_intent: str = Non
     """
     if not value:
         return
-    ctx["context_state"].setdefault("recent_entities", {})[slot_name] = {
+    state = ctx["context_state"]
+    state.setdefault("recent_entities", {})[slot_name] = {
         "value": value,
         "ts": time.time(),
         "intent": followup_intent,
     }
+    try:
+        manager = get_context_manager(state, sync_legacy_entities=False)
+        execution = manager.current_execution()
+        source = (execution or {}).get("intent") or ctx.get("canonical_intent") or followup_intent or "user_command"
+        manager.remember_entity(slot_name, value, source=source)
+    except (TypeError, ValueError):
+        # Legacy contexts in tests/third-party integrations remain supported.
+        pass
 
 
 def _resolve_app_target(ctx, captured_text: str):

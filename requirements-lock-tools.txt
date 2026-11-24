@@ -1,2 +1,3 @@
 # Used only to regenerate requirements-*.lock.txt files.
+pip==26.3
 pip-tools==7.6.2

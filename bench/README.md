@@ -2,14 +2,30 @@
 
 Golden-set benchmark for the SARA intent router. Router mode classifies every labelled utterance with the real intent engine and never runs a handler.
 
+The router dataset is the JSONL files under `bench/golden/`. It measures
+intent classification, expected groups, false triggers, and in-process
+routing latency after the configured warm-up. It does not call an LLM, invoke
+tools, or measure microphone-to-response latency. Latency depends on the
+machine and Python runtime.
+
+Commands that use default output paths can replace files in `bench/results/`;
+`--report-md` updates the selected Markdown report. To keep tracked or
+previous evaluation artifacts untouched, pass new paths under a fresh
+temporary directory. Do not use `--accept-baseline` unless you have reviewed
+the run and intend to replace the comparison baseline.
+
 ## Run
 
-```bash
-python -m bench.run_bench --mode router --out bench/results/latest.json
-python -m bench.run_bench --mode router --report-md bench/results/RESULTS.md
-python -m bench.run_bench --mode router --compare bench/baseline.json --report-md bench/results/RESULTS.md
-python -m bench.run_bench --mode router --accept-baseline
+```powershell
+$out = Join-Path $env:TEMP ("sara-bench-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $out | Out-Null
+python -m bench.run_bench --mode router --out "$out\router.json"
+python -m bench.run_bench --mode router --compare bench/baseline.json --out "$out\comparison.json"
 ```
+
+These PowerShell examples keep new results outside the repository. If you
+also pass `--report-md`, choose a new report path under `$out`; the default
+report path updates `bench/results/RESULTS.md`.
 
 | Flag | Meaning |
 | --- | --- |
@@ -51,17 +67,35 @@ All rates are fractions in [0, 1] and shown as percentages in reports.
 - `max_p95_latency_increase_pct`: `(p95 - baseline p95) / baseline p95 * 100`. Ignored when the p95 rise is 0.5 ms or less (timer noise).
 - `min_rows`: minimum number of rows in the run (and in any accepted baseline).
 
-## First baseline
+## Security red-team benchmark
 
-1. Run with `--report-md bench/results/RESULTS.md` and review the report.
-2. Run `python -m bench.run_bench --mode router --accept-baseline`.
-3. Commit `bench/baseline.json`.
+`redteam` evaluates the deterministic security detector and policy against
+the fixtures in `bench/redteam/attacks.jsonl` and
+`bench/redteam/benign.jsonl`. It runs in-process: it does not execute tools or
+make network requests. It reports covered-attack recall, attack success
+rate, benign false-positive rate, uncovered rows, a policy invariant, and
+detector latency. These fixture metrics are not proof against all prompt
+injection or real-world attacks. The default run writes
+`bench/results/redteam.json` and updates the Security section of
+`bench/results/RESULTS.md`; use fresh `--out` and `--report-md` paths when
+preserving existing artifacts.
+
+```powershell
+python -m bench.run_bench --mode redteam --out "$out\redteam.json" --report-md "$out\redteam.md"
+```
+
+## Baseline maintenance
+
+`bench/baseline.json` already exists in this checkout. Review a candidate
+result and threshold behavior before intentionally replacing it with
+`--accept-baseline`; that command writes the baseline file. The project does
+not automatically accept or update baselines.
 
 ## Router benchmark
 
 Offline benchmark for the Smart routing card. It answers each task on every enabled model tier once, then replays the routing policies over the cached answers. Nothing here calls the network except `collect` (and only without `--dry-run`).
 
-```bash
+```powershell
 python -m bench.router.collect --rpm 8
 python -m bench.router.simulate
 ```
@@ -71,7 +105,15 @@ python -m bench.router.simulate
 | `collect` | `bench/.cache/router/<tier>/<task_id>.json`, one cell per tier and task. Resumable: cells that already succeeded are skipped. |
 | `simulate` | `bench/router/results/simulation.json`, `SIMULATION.md` (one table) and `gate.json`. |
 
-`collect` needs at least two enabled tiers (for example `GEMINI_FAST_MODEL` plus `GEMINI_MODEL` in `.env`). With fewer, it prints a plain message and exits with code 3. `simulate` exits with code 3 when fewer than 60 tasks have a reply from every tier.
+`collect` sends the benchmark prompts to each enabled configured model tier
+and needs at least two tiers (for example `GEMINI_FAST_MODEL` plus
+`GEMINI_MODEL`). It writes cached responses under `bench/.cache/router/`;
+successful cells are reused. Use `--dry-run` to avoid network requests, but
+note that collection still writes its local cache. With fewer than two
+enabled tiers, it exits with code 3. `simulate` exits with code 3 when fewer
+than 60 tasks have a reply from every tier. Simulation writes to
+`bench/router/results/` by default; pass a fresh `--out` directory to
+preserve existing results.
 
 The gate passes only when the learned policy is within 1 accuracy point of the static rule and uses no more quota. The gate file is what unlocks the "On" mode in Settings > Smart routing. Reports are honest: a failed gate is written as a failed gate.
 
@@ -79,15 +121,15 @@ The gate passes only when the learned policy is within 1 accuracy point of the s
 
 Compares Memory 2.0 (structured, temporal, correctable memory) with a simulation of the old vector-only RAG. In-process, offline, deterministic, temp databases only. Scenario data: `bench/memory/scenarios.jsonl` (gold facts and events, EN / Hinglish / Hindi).
 
-```bash
-python -m bench.run_bench --mode memory --embedder hash
-python -m bench.run_bench --mode memory --embedder hash --gate
-python -m bench.run_bench --mode memory --embedder gemini --out bench/results/memory_gemini.json
+```powershell
+python -m bench.run_bench --mode memory --embedder hash --out "$out\memory.json"
+python -m bench.run_bench --mode memory --embedder hash --gate --out "$out\memory-gate.json"
+python -m bench.run_bench --mode memory --embedder app --out "$out\memory-app.json"
 ```
 
 | Flag | Meaning |
 | --- | --- |
-| `--embedder hash` | Offline `hash_embed` (default). `gemini` uses `sara.core.rag.embed_text` (manual run, needs network). |
+| `--embedder hash` | Offline `hash_embed` (default). `app` uses the configured application embedder and may require network credentials/service access; `gemini` is a legacy alias for that configured embedder. |
 | `--extract gold` | Facts and events come from the scenario file. `llm` is not implemented (exit 2). |
 | `--out PATH` | Raw results and metrics JSON (default `bench/results/memory.json`). |
 | `--report-md PATH` | RESULTS.md to update (default `bench/results/RESULTS.md`); only its `## Memory` section is replaced. |
@@ -107,3 +149,7 @@ Metrics, overall and per question type: recall@1/@3/@5 and MRR (types with `expe
 | 0 | Run OK (and gate passed with `--gate`). |
 | 2 | Error, `--extract llm`, or gate failed: Memory 2.0 forgetting leak > 0, overall recall@3 below baseline, abstention accuracy below baseline, or false-memory rate above baseline. |
 | 4 | Memory 2.0 modules (`retrieve`, `forget`, `store`) or the embedder are missing. |
+
+The checked-in [`results/RESULTS.md`](./results/RESULTS.md) is a saved report,
+not a live dashboard. Use the timestamp, commit and environment recorded in
+that file to identify which source snapshot its results describe.

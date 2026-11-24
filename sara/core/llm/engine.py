@@ -73,6 +73,44 @@ _TURN_LANGUAGE_NOTES = {
 _HISTORY_CLIP_CHARS = 700
 
 
+# ---------------------------------------------------------------------------
+# BUG-FIX: LLM history poisoning guard (2026-11)
+#
+# Small local models (e.g. qwen3:4b) fall into in-context attractor loops
+# when generic CACI clarification strings or resolver fallback responses are
+# stored in _history.  The model sees an example of itself refusing a
+# question and repeats that pattern on structurally similar follow-up turns.
+#
+# Pattern covers the two main generic-fallback templates emitted by:
+#   • CACI FollowUpResolver._clarify() → "Which item are you referring to?"
+#     "What should I explain?" etc.
+#   • dispatcher quick-reply path   → "I don't understand X. Please rephrase"
+#   • SaraLLM guard-rail fallback   → "Please rephrase your question clearly."
+#
+# GUI transcript DB (conversation_log) is NOT affected – those writes happen
+# separately via db.log_message() in the dispatcher and are intentionally
+# kept for debugging.  Only the in-context deque (_history) is filtered.
+# ---------------------------------------------------------------------------
+_GENERIC_REFUSAL_RE = re.compile(
+    r"""(?:
+        I\s+don'?t\s+understand\b          # "I don't understand …"
+      | [Pp]lease\s+rephrase\b             # "Please rephrase …"
+      | [Pp]lease\s+clarify\s+what\b       # "Please clarify what you'd like"
+      | Which\s+item\s+are\s+you\s+referring\b  # CACI entity clarification
+      | What\s+should\s+I\s+explain\b      # CACI explain clarification
+      | Which\s+(?:item|result|file|app|action)\s+do\s+you\s+mean\b  # ordinal clarify
+      | What\s+(?:topic|place|thing)\s+should\s+I\b  # topic-switch clarification
+    )""",
+    re.I | re.VERBOSE,
+)
+
+
+def _is_refusal_response(text: str) -> bool:
+    """Return True when *text* is a generic CACI clarification or fallback
+    string that must not be stored in the LLM few-shot history deque."""
+    return bool(text and _GENERIC_REFUSAL_RE.search(text))
+
+
 def _clip_history(text: str) -> str:
     """Old turns ride along in every later prompt, so one huge message (a
     pasted article, a 3000-letter keyboard slip) would slow the next ten
@@ -868,6 +906,14 @@ class SaraLLM:
         # history every turn diverged at message 2, so all ~1,400 prompt
         # tokens were re-read on every turn (0.5-0.9 s measured).
         for u, a in history:
+            # BUG-FIX cross-turn guard (2026-11): defence-in-depth filter.
+            # _record_exchange() already blocks generic refusals at write time,
+            # but history entries loaded from DB (load_history) or written by
+            # older code paths may still contain fallback strings.  Skip any
+            # pair whose assistant side is a known generic CACI/dispatcher
+            # refusal so it cannot act as a few-shot "refuse this" example.
+            if _is_refusal_response(a):
+                continue
             msgs.append({"role": "user", "content": _clip_history(u)})
             msgs.append({"role": "assistant", "content": _clip_history(a)})
         # PRODUCTION-AUDIT ADDITION (Phase 2 — RAG): retrieved long-term
@@ -998,6 +1044,8 @@ class SaraLLM:
             )
             contents.append({"role": "model", "parts": [{"text": "Understood."}]})
         for u, a in history:
+            if _is_refusal_response(a):
+                continue
             contents.append({"role": "user", "parts": [{"text": _clip_history(u)}]})
             contents.append({"role": "model", "parts": [{"text": _clip_history(a)}]})
         contents.append({"role": "user", "parts": [{"text": f"[System] {_current_time_note()}"}]})
@@ -1012,6 +1060,8 @@ class SaraLLM:
     # ── History ────────────────────────────────────────────────────────
 
     def _append_history(self, prompt: str, reply: str) -> None:
+        if _is_refusal_response(reply):
+            return
         dropped = None
         with self._history_lock:
             if self._history and self._history[-1][0] == prompt:
@@ -1070,11 +1120,23 @@ class SaraLLM:
         of this codebase treats optional text (e.g. summarize_text()
         above) -- a blank prompt or reply is silently skipped rather than
         polluting history with a no-op turn.
+
+        BUG-FIX (LLM history poisoning, 2026-11): generic CACI
+        clarification strings and dispatcher fallback responses ("I don't
+        understand … Please rephrase") are excluded from the in-context
+        history deque.  Small local models (qwen3:4b) fall into attractor
+        loops when these strings appear as "assistant" examples in their
+        few-shot context, causing them to repeat the refusal template on
+        structurally similar follow-up inputs.  The GUI DB transcript is
+        not affected; callers still record those via db.log_message().
         """
         u_clean = (user_input or "").strip()
         r_clean = (reply or "").strip()
         if u_clean and r_clean:
+            if _is_refusal_response(r_clean):
+                return  # do not poison the LLM few-shot context
             self._append_history(u_clean, r_clean)
+
 
     def load_history(self, history: List[Tuple[str, str]]) -> None:
         if not history:
@@ -1085,7 +1147,7 @@ class SaraLLM:
             for user_prompt, assistant_reply in history[-limit:]:
                 u_clean = (user_prompt or "").strip()
                 a_clean = (assistant_reply or "").strip()
-                if u_clean and a_clean:
+                if u_clean and a_clean and not _is_refusal_response(a_clean):
                     self._history.append((u_clean, a_clean))
 
     # ── Streaming core (Highly Optimized) ──────────────────────────────

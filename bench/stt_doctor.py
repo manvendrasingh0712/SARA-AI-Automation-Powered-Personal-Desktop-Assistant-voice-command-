@@ -112,25 +112,13 @@ def stage_imports() -> dict:
             )
             _stage(mod, _NO if critical else _WARN, f"{type(exc).__name__}: {exc} ({why})")
 
-    # The documented VAD killer: webrtcvad imports pkg_resources at runtime,
-    # which setuptools >= 82 removed. requirements.txt pins setuptools<82 for
-    # exactly this reason and calls it "silently disables VAD".
+    # Check the VAD module directly. Supported webrtcvad-wheels releases use
+    # importlib.metadata on Python 3.11 and do not depend on pkg_resources.
     try:
         import setuptools
 
         ver = getattr(setuptools, "__version__", "?")
-        major = int(str(ver).split(".")[0])
-        if major >= 82 and not found.get("webrtcvad"):
-            _stage(
-                "setuptools<82 pin",
-                _NO,
-                f"setuptools {ver} removed pkg_resources, which is why "
-                f"webrtcvad failed to import. Fix: pip install 'setuptools<82'",
-            )
-        elif major >= 82:
-            _stage("setuptools<82 pin", _WARN, f"setuptools {ver} (>=82) but webrtcvad still imports")
-        else:
-            _stage("setuptools<82 pin", _OK, f"setuptools {ver}")
+        _stage("setuptools", _OK, f"{ver} (VAD uses importlib.metadata on Python 3.11)")
     except Exception as exc:
         _stage("setuptools check", _SKIP, str(exc))
 

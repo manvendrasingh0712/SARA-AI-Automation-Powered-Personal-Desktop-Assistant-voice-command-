@@ -179,21 +179,15 @@ _ACK_PHRASES = (
     "On it!",
     "Sure thing!",
     "Ek second...",
-    "Done-ish, hold on!",
-    "Coming right up!",
-    "okay sir!",
-    "loading...!",
-    "processing...",
-    "Just a sec!",
-    "doing now!",
-    "Got it, working on it!",
-    "wait ,  i am analysing!",
     "Right away!",
-    "Karti hoon, thoda wait!",
+    "Coming right up!",
+    "Checking that now!",
+    "Just a moment!",
+    "Got it, working on it!",
+    "Ek second, abhi karti hoon!",
     "Working on it!",
     "Sure, give me a moment!",
-    "Okay, hang tight!",
-    "On it, please wait!",
+    "On it, one moment!",
 )
 
 # ── Last-used ack phrase index (NEW) ─────────────────────────────────────
@@ -352,13 +346,46 @@ def _run_activity(ctx: dict, icon: str, start_text: str, done_text: str, error_t
     _activity(ctx, "start", icon, start_text)
     try:
         result = call()
-    except Exception:
+    except Exception as exc:
         _activity(ctx, "error", icon, error_text)
+        try:
+            from sara.core.conversation.contracts import ExecutionOutcome, ExecutionStatus
+            from sara.core.conversation.context import report_execution_outcome
+
+            report_execution_outcome(
+                ctx, ExecutionOutcome(ExecutionStatus.FAILED, error_class=type(exc).__name__)
+            )
+        except (ImportError, TypeError):
+            pass
         raise
-    if _activity_failed(result):
+    cancelled = bool(getattr(ctx.get("cancel_event"), "is_set", lambda: False)())
+    failed = _activity_failed(result)
+    if cancelled:
+        _activity(ctx, "error", icon, error_text)
+    elif failed:
         _activity(ctx, "error", icon, error_text)
     else:
         _activity(ctx, "done", icon, done_text)
+    try:
+        from sara.core.conversation.contracts import ExecutionOutcome, ExecutionStatus
+        from sara.core.conversation.context import report_execution_outcome
+
+        status = (
+            ExecutionStatus.CANCELLED if cancelled
+            else ExecutionStatus.FAILED if failed
+            else ExecutionStatus.SUCCEEDED
+        )
+        report_execution_outcome(
+            ctx,
+            ExecutionOutcome(
+                status,
+                result_summary=error_text if failed else done_text,
+                error_class="operation_reported_failure" if failed else ("cancelled" if cancelled else None),
+                establishes_context=status is ExecutionStatus.SUCCEEDED,
+            ),
+        )
+    except (ImportError, TypeError):
+        pass
     return result
 
 

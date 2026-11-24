@@ -216,26 +216,67 @@ def build_core_objects(ui_update):
 
     ui_update("boot_progress", "Starting voice engine...", 20)
 
+    initialized = {}
+    init_futures = {}
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="sara-init") as pool:
         # audio_level: GUI orb's live level meter (js/home.js 'ev:audio_level').
         # Both callbacks are called from a dedicated background thread inside
         # the audio engine itself (never the real-time mic/output callback),
         # so calling straight into ui_update() here is safe.
-        tts_future = pool.submit(
+        init_futures["voice"] = pool.submit(
             TextToSpeech,
             aec=aec,
             on_audio_level=lambda lvl: ui_update("audio_level", "tts", lvl),
         )
-        ears_future = pool.submit(
+        init_futures["ears"] = pool.submit(
             SpeechToText,
             aec=aec,
             on_audio_level=lambda lvl: ui_update("audio_level", "mic", lvl),
         )
-        db_future = pool.submit(PreferencesDB)
+        init_futures["db"] = pool.submit(PreferencesDB)
+        init_errors = []
+        for name, future in init_futures.items():
+            try:
+                initialized[name] = future.result()
+            except Exception as init_error:
+                init_errors.append((name, init_error))
 
-        voice = tts_future.result()
-        ears = ears_future.result()
-        db = db_future.result()
+    if init_errors:
+        # All constructors have now settled because the pool context was
+        # exited. Close every peer that completed successfully before
+        # propagating the original initialization failure.
+        for name, method in (("ears", "close"), ("voice", "shutdown"), ("db", "close")):
+            resource = initialized.get(name)
+            close = getattr(resource, method, None) if resource is not None else None
+            if not callable(close):
+                continue
+            try:
+                close()
+            except Exception as cleanup_error:
+                logger.warning(
+                    "Startup cleanup for %s failed (%s)",
+                    name,
+                    type(cleanup_error).__name__,
+                )
+        if aec is not None:
+            try:
+                aec.close()
+            except Exception as cleanup_error:
+                logger.warning(
+                    "Startup cleanup for AEC failed (%s)",
+                    type(cleanup_error).__name__,
+                )
+        name, init_error = init_errors[0]
+        logger.error(
+            "Startup initialization failed for %s (%s)",
+            name,
+            type(init_error).__name__,
+        )
+        raise init_error
+
+    voice = initialized["voice"]
+    ears = initialized["ears"]
+    db = initialized["db"]
 
     ui_update("boot_progress", "Voice engine ready...", 45)
 
@@ -593,7 +634,7 @@ class _WakeWatcher:
 # ----------------------------------------------------------------------------
 
 
-def _wait_for_model(brain, ui_update, timeout_s: float) -> bool:
+def _wait_for_model(brain, ui_update, timeout_s: float, stop_event=None) -> bool:
     """Hold the start-up screen until the local model has loaded (bounded by `timeout_s`; 0 = do not wait).
 
     Live test: "Hello! I am Sara. Systems are online." was spoken about 35 s after launch, but the language model only answered
@@ -603,8 +644,22 @@ def _wait_for_model(brain, ui_update, timeout_s: float) -> bool:
         return True
     try:
         ui_update("boot_progress", "Warming up the language model...", 97)
-        result = brain.wait_until_warm(timeout=float(timeout_s))
-        return bool(getattr(result, "ok", True))
+        if stop_event is None:
+            result = brain.wait_until_warm(timeout=float(timeout_s))
+            return bool(getattr(result, "ok", True))
+
+        deadline = time.monotonic() + float(timeout_s)
+        while not stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            result = brain.wait_until_warm(timeout=min(0.25, remaining))
+            if bool(getattr(result, "ok", False)):
+                return True
+            error = str(getattr(result, "error", "") or "")
+            if error and "timed out" not in error.lower():
+                return False
+        return False
     except Exception as exc:  # noqa: BLE001 -- a missing / failed model must not block start-up
         logger.debug("model warm-up wait skipped: %s", exc)
         return False
@@ -955,7 +1010,14 @@ def run_sara_logic(
         return False
 
     try:
-        _wait_for_model(brain, ui_update, float(getattr(Config, "STARTUP_WARM_WAIT_S", 45.0)))
+        _wait_for_model(
+            brain,
+            ui_update,
+            float(getattr(Config, "STARTUP_WARM_WAIT_S", 45.0)),
+            stop_event,
+        )
+        if stop_event.is_set():
+            return
         ui_update("boot_progress", "Ready!", 100)
 
         greeting = _festival_greeting() or "Hello! I am Sara. Systems are online."

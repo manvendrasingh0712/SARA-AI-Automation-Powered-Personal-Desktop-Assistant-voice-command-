@@ -94,6 +94,8 @@ def _audit_plan_results(
             StepStatus.SUCCESS: "success",
             StepStatus.FAILED: "fail",
             StepStatus.SKIPPED: "skipped",
+            StepStatus.CANCELLED: "skipped",
+            StepStatus.UNVERIFIED: "unknown",
         }
         for step_result in results:
             outcome = outcome_by_status.get(step_result.status)
@@ -509,6 +511,26 @@ def execute_plan(
             output = _dispatch_with_timeout(
                 dispatch, step.tool, step.arguments, this_step_timeout, step_executor
             )
+            reported = getattr(output, "caci_execution_status", None)
+            if reported in {"failed", "cancelled", "unverified"}:
+                status = StepStatus.UNVERIFIED
+                if reported == "failed":
+                    status = StepStatus.FAILED
+                elif reported == "cancelled":
+                    status = StepStatus.CANCELLED
+                event_status = "success" if status == StepStatus.SUCCESS else "fail"
+                _fire_plan_event(on_event, "step", {"index": index, "tool": step.tool, "status": event_status})
+                return (
+                    StepResult(
+                        step=step,
+                        status=status,
+                        output=output,
+                        error=(getattr(output, "caci_error_class", None) or "execution outcome was not verified"),
+                        attempts=attempts,
+                    ),
+                    False,
+                    None,
+                )
             _fire_plan_event(on_event, "step", {"index": index, "tool": step.tool, "status": "success"})
             logger.info("Step %d ('%s') succeeded on first attempt.", index, step.tool)
             return (
@@ -642,6 +664,23 @@ def execute_plan(
                 retry_dispatch_timeout,
                 step_executor,
             )
+            reported = getattr(output, "caci_execution_status", None)
+            if reported in {"failed", "cancelled", "unverified"}:
+                status = StepStatus.UNVERIFIED
+                if reported == "failed":
+                    status = StepStatus.FAILED
+                elif reported == "cancelled":
+                    status = StepStatus.CANCELLED
+                _fire_plan_event(on_event, "step", {"index": index, "tool": step.tool, "status": "fail"})
+                return (
+                    StepResult(
+                        step=step, status=status, output=output,
+                        error=(getattr(output, "caci_error_class", None) or "execution outcome was not verified"),
+                        attempts=attempts,
+                    ),
+                    False,
+                    None,
+                )
             _fire_plan_event(on_event, "step", {"index": index, "tool": step.tool, "status": "success"})
             logger.info(
                 "Step %d ('%s') succeeded after 1 correction retry.",
@@ -795,14 +834,18 @@ def execute_plan(
     success_count = sum(1 for r in results if r.status == StepStatus.SUCCESS)
     failed_count = sum(1 for r in results if r.status == StepStatus.FAILED)
     skipped_count = sum(1 for r in results if r.status == StepStatus.SKIPPED)
+    cancelled_count = sum(1 for r in results if r.status == StepStatus.CANCELLED)
+    unverified_count = sum(1 for r in results if r.status == StepStatus.UNVERIFIED)
 
     logger.info(
         "Plan execution finished: %d step(s) (%d success, %d failed, "
-        "%d skipped), aborted=%s, elapsed=%.2fs",
+        "%d skipped, %d cancelled, %d unverified), aborted=%s, elapsed=%.2fs",
         len(results),
         success_count,
         failed_count,
         skipped_count,
+        cancelled_count,
+        unverified_count,
         aborted,
         elapsed_s,
     )
@@ -838,6 +881,8 @@ def _build_final_message(
     successes = [r for r in results if r.status == StepStatus.SUCCESS and r.output]
     failures = [r for r in results if r.status == StepStatus.FAILED]
     skipped = [r for r in results if r.status == StepStatus.SKIPPED]
+    cancelled = [r for r in results if r.status == StepStatus.CANCELLED]
+    unverified = [r for r in results if r.status == StepStatus.UNVERIFIED]
 
     parts: List[str] = [r.output for r in successes if r.output]
 
@@ -853,6 +898,14 @@ def _build_final_message(
         parts.append(
             f"I skipped {skipped_tools} since an earlier step it depended on didn't succeed."
         )
+
+    if cancelled:
+        cancelled_tools = ", ".join(r.step.tool for r in cancelled)
+        parts.append(f"The {cancelled_tools} step was cancelled.")
+
+    if unverified:
+        unverified_tools = ", ".join(r.step.tool for r in unverified)
+        parts.append(f"I ran {unverified_tools}, but couldn't verify completion.")
 
     if aborted and abort_reason:
         parts.append("I had to stop early -- it was taking too long.")

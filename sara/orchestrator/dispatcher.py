@@ -27,6 +27,21 @@ logger = logging.getLogger("sara.dispatcher")
 
 from sara.core.intent import detect_intent, is_negated_action_request
 from sara.core.unmatched_log import log_unmatched
+from sara.core.conversation import emit_caci_diagnostic, execute_tracked, get_context_manager, resolve_followup
+from sara.core.conversation.context import action_log_outcome
+from sara.core.conversation.contracts import ResolutionCategory, ResolutionResult
+from sara.core.conversation.resolver import _ORDINAL
+from sara.core.conversation.system_media import (
+    SYSTEM_MEDIA_CAPABILITIES,
+    execute_control,
+    proposal_from_tool_call,
+    resolve_control_command,
+)
+from sara.core.conversation.universal import (
+    UNIVERSAL_CAPABILITIES,
+    execute_universal,
+    resolve_universal_command,
+)
 from sara.tools import system as system_tools
 
 from .text_utils import _extract_name, _is_exit_command
@@ -436,14 +451,21 @@ def _replay_guarded(pending: dict, ctx: dict) -> _Optional[str]:
     if _guard is None:
         return None
     try:
-        return _guard.replay_confirmed(
-            pending,
+        replay_intent = str(pending.get("tool") or pending.get("target") or "confirmed_action")
+        return execute_tracked(
             ctx,
-            handlers=_INTENT_HANDLERS,
-            simple_actions=system_tools.SIMPLE_ACTIONS,
-            detect_intent=detect_intent,
-            build_fake_match=build_fake_match,
-            cancel_event=TURN_STATE.current_event(),
+            replay_intent,
+            lambda: _guard.replay_confirmed(
+                pending,
+                ctx,
+                handlers=_INTENT_HANDLERS,
+                simple_actions=system_tools.SIMPLE_ACTIONS,
+                detect_intent=detect_intent,
+                build_fake_match=build_fake_match,
+                cancel_event=TURN_STATE.current_event(),
+            ),
+            validated_parameters=pending.get("arguments") or {},
+            cancel_check=TURN_STATE.current_event().is_set,
         )
     except Exception:
         return None
@@ -593,7 +615,24 @@ def _build_plan_dispatch_fn(ctx: dict):
             if confirmation is not None:
                 action, target, prompt = confirmation
                 raise PlanStepRequiresConfirmation(action, target, prompt)
-        result = tool_handler(fake_match, ctx)
+        control_proposal = proposal_from_tool_call(mapped_intent, tool_args)
+        capability = SYSTEM_MEDIA_CAPABILITIES.get(mapped_intent)
+        call = (
+            (lambda: execute_control(ctx, control_proposal))
+            if control_proposal is not None
+            else (lambda: tool_handler(fake_match, ctx))
+        )
+        result = execute_tracked(
+            ctx, mapped_intent,
+            call,
+            domain=control_proposal.domain if control_proposal else None,
+            target=control_proposal.target if control_proposal else None,
+            operation=control_proposal.operation if control_proposal else None,
+            validated_parameters=tool_args,
+            modification_capabilities=capability.operations if capability else (),
+            cancel_check=TURN_STATE.current_event().is_set,
+            include_outcome=True,
+        )
         if result is None:
             raise RuntimeError(
                 f"Handler for intent '{mapped_intent}' (tool '{tool_name}') "
@@ -748,6 +787,7 @@ def _handle_command(
         confirm_state = {}
     if context_state is None:
         context_state = {}
+    caci_context = get_context_manager(context_state)
     if session_control is None:
         session_control = {}
 
@@ -798,6 +838,9 @@ def _handle_command(
     if _is_exit_command(lowered, _FORGET_WORDS):
         ui_update("status", "thinking")
         brain.clear_memory()
+        caci_context.start_session()
+        for _key in ("recent_entities", "_caci_synced_legacy_entities", "last_reply", "last_intent", "last_user_input", "prev_intent", "prev_user_input", "last_resolution"):
+            context_state.pop(_key, None)
         reply = "Done, I've cleared our conversation history."
         ui_update("status", "speaking")
         tts.speak(reply, fast=True)
@@ -827,6 +870,9 @@ def _handle_command(
         "playback_state": playback_state,
         "confirm_state": confirm_state,
         "context_state": context_state,
+        "caci_context": caci_context,
+        "turn_id": str(TURN_STATE.generation()),
+        "cancel_event": cancel_event,
         "stt_confidence": stt_confidence,
     }
 
@@ -935,19 +981,27 @@ def _handle_command(
                         result = "Sorry, I lost track of what I was confirming."
                 elif action == "close_app":
                     label = _activity_label(target)
-                    result = _run_activity(
-                        ctx, "app", f"Closing {label}", f"{label} closed", f"Couldn't close {label}",
-                        lambda: _call_with_timeout(
-                            system_tools.close_application, target, tool_name="close_application"
+                    result = execute_tracked(
+                        ctx, "close_app",
+                        lambda: _run_activity(
+                            ctx, "app", f"Closing {label}", f"{label} closed", f"Couldn't close {label}",
+                            lambda: _call_with_timeout(
+                                system_tools.close_application, target, tool_name="close_application"
+                            ),
                         ),
+                        cancel_check=cancel_event.is_set,
                     )
                 elif action == "stop_service":
                     label = _activity_label(target)
-                    result = _run_activity(
-                        ctx, "service", f"Stopping {label}", f"{label} stopped", f"Couldn't stop {label}",
-                        lambda: _call_with_timeout(
-                            system_tools.stop_service, target, tool_name="stop_service"
+                    result = execute_tracked(
+                        ctx, "stop_service",
+                        lambda: _run_activity(
+                            ctx, "service", f"Stopping {label}", f"{label} stopped", f"Couldn't stop {label}",
+                            lambda: _call_with_timeout(
+                                system_tools.stop_service, target, tool_name="stop_service"
+                            ),
                         ),
+                        cancel_check=cancel_event.is_set,
                     )
                 elif action == "forget_all_memories":
                     rag = ctx.get("notes_memory")
@@ -1007,6 +1061,81 @@ def _handle_command(
             _cancel_pending(confirm_state.pop("pending", None))
 
     intent, match = detect_intent(user_input)
+    control_proposal = resolve_control_command(user_input or "", intent, match, caci_context)
+    universal_proposal = None
+    if control_proposal is not None:
+        context_state["last_resolution"] = ResolutionResult(
+            category=control_proposal.category,
+            canonical_intent_candidate=control_proposal.intent,
+            proposed_operation=control_proposal.operation,
+            extracted_parameters=control_proposal.guard_arguments,
+            certainty="high" if control_proposal.category is ResolutionCategory.NEW_INTENT else "medium",
+            clarification_required=bool(control_proposal.clarification or control_proposal.unsupported_message),
+            clarification_prompt=control_proposal.clarification or control_proposal.unsupported_message,
+            reason="system/media adapter resolved from explicit wording and fresh typed state",
+        ).to_dict()
+        if control_proposal.unsupported_message:
+            return _quick(ctx, control_proposal.unsupported_message)
+        if control_proposal.clarification:
+            return _quick(ctx, control_proposal.clarification)
+        intent = control_proposal.intent
+    else:
+        universal_proposal = None
+        _ENTITY_INTENTS = {
+            "open_app", "close_app", "open_file", "open_url",
+            "complete_todo", "delete_todo", "switch_to_application",
+            "run_routine", "reminder_add", "calendar_create",
+        }
+        should_check_universal = (
+            intent == "chat"
+            or (intent in UNIVERSAL_CAPABILITIES and intent not in _INTENT_HANDLERS)
+            or (
+                intent in _ENTITY_INTENTS
+                and bool(
+                    _ORDINAL.search(user_input or "")
+                    or re.search(
+                        r"\b(?:wahi|us|that|this|same|folder|isko|isse|use|pehle|dusra|previous|nahi|actually|instead|routine)\b",
+                        user_input or "",
+                        re.I,
+                    )
+                )
+            )
+        )
+        if should_check_universal:
+            universal_proposal = resolve_universal_command(
+                user_input or "", intent, match, caci_context, context_state, db=db
+            )
+        if universal_proposal is not None:
+            context_state["last_resolution"] = ResolutionResult(
+                category=universal_proposal.category,
+                canonical_intent_candidate=universal_proposal.intent,
+                proposed_operation=universal_proposal.operation,
+                extracted_parameters=universal_proposal.guard_arguments,
+                certainty="high" if universal_proposal.category is ResolutionCategory.NEW_INTENT else "medium",
+                clarification_required=bool(universal_proposal.clarification or universal_proposal.unsupported_message),
+                clarification_prompt=universal_proposal.clarification or universal_proposal.unsupported_message,
+                reason=universal_proposal.reason or "universal CACI adapter resolved from session context",
+            ).to_dict()
+            emit_caci_diagnostic(
+                "resolution",
+                category=universal_proposal.category.value,
+                intent=universal_proposal.intent,
+                domain=universal_proposal.domain,
+                clarification_reason=universal_proposal.clarification or universal_proposal.unsupported_message,
+            )
+            if universal_proposal.unsupported_message:
+                return _quick(ctx, universal_proposal.unsupported_message)
+            if universal_proposal.clarification:
+                return _quick(ctx, universal_proposal.clarification)
+            intent = universal_proposal.intent
+        else:
+            resolution = resolve_followup(user_input or "", caci_context, detected_intent=intent)
+            context_state["last_resolution"] = resolution.to_dict()
+            # Only short, unmistakable contextual fragments are intercepted here.
+            # Resolved proposals never execute in the resolver; domain adapters and
+            # this dispatcher still own validation, policy and tool execution.
+            if intent == "chat" and resolution.clarification_required and len((user_input or "").split()) <= 8:
+                return _quick(ctx, resolution.clarification_prompt or "Which item do you mean?")
     # Conversation state for follow-ups ("uska", "wahi dobara", "pehle wala"): what was asked and which route took it.
     # last_reply is filled in by _quick() / the chat path; last_entities is the existing recent_entities store.
     context_state["prev_intent"] = context_state.get("last_intent")
@@ -1096,6 +1225,94 @@ def _handle_command(
             if compound_reply is not None:
                 return compound_reply
 
+    if control_proposal is not None:
+        _t_annotate(route="caci_system_media", intent=intent)
+        _t_mark("route_done")
+        blocked = _guard_check(
+            intent,
+            _ORIGIN_USER_DIRECT,
+            args=control_proposal.guard_arguments,
+            text=user_input or "",
+        )
+        if blocked is not None:
+            return _guard_reply(ctx, blocked)
+        if cancel_event.is_set():
+            return ""
+        _t_mark("tool_start")
+        capability = SYSTEM_MEDIA_CAPABILITIES.get(intent)
+        capabilities = capability.operations if capability is not None else ()
+        try:
+            result = execute_tracked(
+                ctx,
+                intent,
+                lambda: execute_control(ctx, control_proposal),
+                domain=control_proposal.domain,
+                target=control_proposal.target,
+                operation=control_proposal.operation,
+                validated_parameters=dict(control_proposal.parameters),
+                modification_capabilities=capabilities,
+                cancel_check=cancel_event.is_set,
+            )
+        except Exception as exc:
+            logger.warning("system/media action failed (%s)", type(exc).__name__)
+            _log_action(db, "system_action", intent, "fail")
+            return _quick(ctx, "Sorry, the system control operation failed.")
+        _t_mark("tool_end")
+        if cancel_event.is_set():
+            return ""
+        reply = _quick(ctx, str(result))
+        _log_action(db, "system_action", intent, action_log_outcome(ctx))
+        if hasattr(brain, "record_exchange"):
+            brain.record_exchange(user_input, reply)
+        return reply
+
+    if universal_proposal is not None and not (universal_proposal.domain == "conversation" and universal_proposal.intent == "chat"):
+        _t_annotate(route="caci_universal", intent=intent)
+        _t_mark("route_done")
+        blocked = _guard_check(
+            intent,
+            _ORIGIN_USER_DIRECT,
+            args=universal_proposal.guard_arguments,
+            text=user_input or "",
+        )
+        if blocked is not None:
+            return _guard_reply(ctx, blocked)
+        if cancel_event.is_set():
+            return ""
+        _t_mark("tool_start")
+        capability = UNIVERSAL_CAPABILITIES.get(intent)
+        capabilities = capability.operations if capability is not None else ()
+        try:
+            result = execute_tracked(
+                ctx,
+                intent,
+                lambda: execute_universal(ctx, universal_proposal),
+                domain=universal_proposal.domain,
+                target=universal_proposal.target,
+                operation=universal_proposal.operation,
+                validated_parameters=dict(universal_proposal.parameters),
+                modification_capabilities=capabilities,
+                cancel_check=cancel_event.is_set,
+            )
+        except Exception as exc:
+            logger.warning("universal action failed (%s)", type(exc).__name__)
+            _log_action(db, "universal_action", intent, "fail")
+            return _quick(ctx, "Sorry, the operation failed.")
+        _t_mark("tool_end")
+        if cancel_event.is_set():
+            return ""
+        reply = _quick(ctx, str(result))
+        _log_action(db, "universal_action", intent, action_log_outcome(ctx))
+        emit_caci_diagnostic(
+            "execution",
+            intent=intent,
+            domain=universal_proposal.domain,
+            status=action_log_outcome(ctx),
+        )
+        if hasattr(brain, "record_exchange"):
+            brain.record_exchange(user_input, reply)
+        return reply
+
     handler = _INTENT_HANDLERS.get(intent)
     if handler is not None:
         _t_annotate(route="regex", intent=intent)
@@ -1105,7 +1322,9 @@ def _handle_command(
             return _guard_reply(ctx, blocked)
         _t_mark("tool_start")
         try:
-            result = handler(match, ctx)
+            result = execute_tracked(
+                ctx, intent, lambda: handler(match, ctx), cancel_check=cancel_event.is_set
+            )
         except Exception as e:
             # A single bad handler (built-in or a sara/skills/ plugin) must
             # never be allowed to propagate up into run_sara_logic()'s
@@ -1143,9 +1362,9 @@ def _handle_command(
                     # original handler's clarifying message, so the user
                     # never ends up with silence or a worse experience.
                     result = retried_result
-            # AUDIT LOG (NEW): handler ran and produced a spoken result --
-            # one "success" entry.
-            _log_action(db, "intent", intent, "success")
+            # Only a typed activity outcome is logged as success/failure;
+            # legacy string-only results remain explicitly unverified.
+            _log_action(db, "intent", intent, action_log_outcome(ctx))
             # HISTORY FIX (NEW): fast-path intent handlers used to never
             # reach SaraLLM's conversation history -- only the plain-chat
             # path at the bottom of this function did. That left the LLM
@@ -1174,10 +1393,13 @@ def _handle_command(
             if intent == "play_pause_media":
                 # "pause music" must pause, "play music" must resume: never one blind toggle.
                 _action = system_tools.media_action_for(user_input)
-            result = _quick(ctx, _action())
+            _action_result = execute_tracked(
+                ctx, intent, _action, cancel_check=cancel_event.is_set
+            )
+            result = _quick(ctx, _action_result)
             _t_mark("tool_end")
             # AUDIT LOG (NEW): zero-arg system action executed successfully.
-            _log_action(db, "system_action", intent, "success")
+            _log_action(db, "system_action", intent, action_log_outcome(ctx))
             # HISTORY FIX (NEW): same gap as the fast-path handler block
             # above -- a zero-arg system action (lock_pc, mute, ...) never
             # made it into SaraLLM's history before. See that block's
@@ -1217,8 +1439,19 @@ def _handle_command(
     context_hint = None
     _tm_start = time.perf_counter()  # per-step timing for the [Timing] log line below
     if intent == "chat":
-        chat_route, context_hint = _route_chat_message(user_input, context_state)
-        _tm_route = time.perf_counter()
+        if (
+            universal_proposal is not None
+            and universal_proposal.domain == "conversation"
+            and universal_proposal.intent == "chat"
+        ):
+            chat_route = "chat"
+            refine_instruction = universal_proposal.parameters.get("instruction", "")
+            prior = universal_proposal.parameters.get("prior_reply", "")
+            context_hint = f"(Refinement instruction: {refine_instruction})\n(Prior answer context: {prior})"
+            _tm_route = time.perf_counter()
+        else:
+            chat_route, context_hint = _route_chat_message(user_input, context_state)
+            _tm_route = time.perf_counter()
 
         if chat_route == "plan":
             _t_annotate(route="planner", intent=intent)
@@ -1308,7 +1541,21 @@ def _handle_command(
                         if blocked is not None:
                             return _guard_reply(ctx, blocked)
                         _t_mark("tool_start")
-                        tool_result = tool_handler(fake_match, ctx)
+                        control_proposal = proposal_from_tool_call(mapped_intent, tool_args)
+                        capability = SYSTEM_MEDIA_CAPABILITIES.get(mapped_intent)
+                        tool_result = execute_tracked(
+                            ctx,
+                            mapped_intent,
+                            (lambda: execute_control(ctx, control_proposal))
+                            if control_proposal is not None
+                            else (lambda: tool_handler(fake_match, ctx)),
+                            domain=control_proposal.domain if control_proposal is not None else None,
+                            target=control_proposal.target if control_proposal is not None else None,
+                            operation=control_proposal.operation if control_proposal is not None else None,
+                            validated_parameters=tool_args,
+                            modification_capabilities=capability.operations if capability is not None else (),
+                            cancel_check=cancel_event.is_set,
+                        )
                         _t_mark("tool_end")
                         if cancel_event.is_set():
                             return ""

@@ -1,15 +1,29 @@
 # Dependency security exceptions
 
-The CI dependency audit ignores only the two setuptools advisories below. The
-same narrow ignore list is applied to the CPU runtime, development, and build
-locks because each includes `setuptools==81.0.0`.
+The previously documented setuptools exceptions below applied to the stale
+`setuptools==81.0.0` lock pins. They are retained here for audit history; CI no
+longer ignores these advisories. Every supported profile now requires
+setuptools 84.1.0 or later, ensuring a newly created Windows venv does not
+retain its seeded vulnerable setuptools version.
 
 | Package | Advisory | Severity | Reason for exception | Review condition |
 | --- | --- | --- | --- | --- |
-| `setuptools==81.0.0` | `PYSEC-2026-3447` / `GHSA-h35f-9h28-mq5c` / `CVE-2026-59890` | Medium (CVSS 6.1) | The issue is Unicode normalization in source-distribution file exclusions on macOS APFS/HFS+. SARA's supported packaging and CI target is Windows; the affected filesystem behavior is not part of that target. | Reassess if macOS packaging or source-distribution publishing is introduced. |
-| `setuptools==81.0.0` | `GHSA-xmj3-9gf7-h52w` | Low | The issue is path traversal through attacker-controlled `namespace_packages.txt` when installing a legacy wheel through setuptools' `install_as_egg` path. The project installs dependencies from reviewed, exact-version locks with pip and does not use that legacy path to process untrusted wheels. | Reassess when the `webrtcvad-wheels`/`pkg_resources` compatibility pin can be removed, or if legacy wheel installation is introduced. |
+| `setuptools==81.0.0` (retired) | `PYSEC-2026-3447` / `GHSA-h35f-9h28-mq5c` / `CVE-2026-59890` | Medium (CVSS 6.1) | Historical exception for Unicode normalization in source-distribution file exclusions on macOS APFS/HFS+. | Resolved by the setuptools 83.0.0 fix; CI now audits this advisory without an ignore. |
+| `setuptools==81.0.0` (retired) | `GHSA-xmj3-9gf7-h52w` | Low | Historical exception for path traversal through attacker-controlled `namespace_packages.txt` in setuptools' legacy `install_as_egg` path. | Resolved by the setuptools 84.1.0 fix; CI now audits this advisory without an ignore. |
 
-The `setuptools<82` runtime bound is currently required because the selected
-`webrtcvad-wheels` release imports `pkg_resources`, which setuptools 82
-removed. This exception does not apply to other setuptools findings or any
-other package. CI continues to fail on every unlisted advisory.
+The obsolete `setuptools<82` runtime bound was removed after verifying that
+`webrtcvad-wheels==2.0.14.post1` uses `importlib.metadata` on supported Python
+3.11. A clean Python 3.11.9 probe imported `webrtcvad`, constructed `Vad()`,
+and passed `pip check` with setuptools 84.1.0. CI fails on every unlisted
+advisory.
+
+## Resolved finding: SoupSieve
+
+`CVE-2026-126190` (`GHSA-mmhr-3c5m-f64f`, High), `CVE-2026-126193`, and
+`CVE-2026-126191` are addressed by requiring SoupSieve 4.1.1 or later. SARA
+uses BeautifulSoup tree
+traversal for fetched-page extraction and hidden-content removal; source
+search found no CSS selector API calls and no `NOCACHE` usage. Python 3.11.5
+is the minimum supported patch release. The audit result is considered closed
+only after clean-profile `pip-audit` verification; this record is not an
+advisory ignore or exception.

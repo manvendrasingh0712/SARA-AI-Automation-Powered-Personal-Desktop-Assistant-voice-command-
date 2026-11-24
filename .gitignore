@@ -8,6 +8,7 @@
 !.env.example
 env.txt
 credentials.json
+.wrangler/
 token.json
 client_secret*.json
 client_secrets*.json

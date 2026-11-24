@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>A voice-first AI desktop assistant for Windows, engineered for low-latency interaction, local inference, tool execution, semantic memory, automation, and a polished desktop UI.</strong>
+  <strong>A Windows-first AI desktop assistant combining voice and text interaction, local inference, policy-routed tools, semantic memory, automation, and a desktop UI.</strong>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" />
   </a>
   <a href="https://www.python.org/">
-    <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11" />
+    <img src="https://img.shields.io/badge/Python-3.11.5%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11.5+" />
   </a>
   <a href="https://ollama.com/">
     <img src="https://img.shields.io/badge/LLM-Ollama%20%7C%20Gemini-111111?style=for-the-badge" alt="Ollama and Gemini" />
@@ -118,7 +118,7 @@ This separation is what makes SARA interesting as an engineering project: the ha
 
 ### 🎙️ Voice & Speech
 
-- Wake-word based interaction
+- Wake-phrase interaction through a configured wake model when available, with STT fallback behavior
 - Faster-Whisper speech recognition
 - English, Hindi, and Hinglish workflows
 - VAD / silence gating
@@ -447,7 +447,7 @@ The six destinations are available from a floating, bottom-centered navigation p
 
 | Layer | Technology | Role |
 |---|---|---|
-| Language | Python 3.11 | Core application and orchestration |
+| Language | Python 3.11.5+ | Core application and orchestration |
 | Desktop shell | pywebview | Native desktop window + JS bridge |
 | Frontend | HTML / CSS / JavaScript | Interactive assistant UI |
 | STT | faster-whisper | Speech recognition |
@@ -538,10 +538,7 @@ SARA-AI/
 ├── requirements-build.lock.txt
 ├── requirements-dev.lock.txt
 ├── BUILD.md
-├── CHANGELOG.md
 ├── CONTRIBUTING.md
-├── docs/NEXT_STEPS.md
-├── docs/PROJECT_MEMORY.md
 └── LICENSE
 ```
 
@@ -552,12 +549,16 @@ SARA-AI/
 ### Prerequisites
 
 - Windows 10/11
-- Python 3.11
+- Python 3.11.5 or newer, within the Python 3.11 line (64-bit). Python
+  3.11.0–3.11.4 and Python 3.12+ are unsupported.
 - Working microphone and audio output
 - Ollama for local LLM mode
 - CPU runtime is supported; GPU package installation is currently blocked by
   upstream ONNX Runtime dependency metadata (see dependency notes below)
 - Kokoro model files
+- Network access on first STT use if the configured faster-whisper model is
+  absent from the local Hugging Face cache; the loader tries the cache first
+  and then allows the model download
 
 ### 1. Clone
 
@@ -569,17 +570,23 @@ cd SARA-AI-Automation-Powered-Personal-Desktop-Assistant-voice-command-
 ### 2. Create the virtual environment
 
 ```powershell
+py -3.11 -c "import sys; assert (3, 11, 5) <= sys.version_info[:3] < (3, 12), f'SARA AI requires Python >=3.11.5,<3.12; found {sys.version.split()[0]}'"
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip==26.3
+python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
 ```
+
+The documented dependency profile baseline is Python 3.11.9+ within the
+Python 3.11 line. The application support policy remains Python 3.11.5+.
 
 ### 3. Install dependencies
 
 The reproducible supported profile is CPU-only. It includes exact resolved
-versions for Python 3.11 on Windows x64:
+versions for Python 3.11.5+ on Windows x64:
 
 ```powershell
-python -m pip install -r requirements-cpu.lock.txt
+python -m pip install --require-hashes -r requirements-cpu.lock.txt
 python -m pip check
 python -c "import onnxruntime as ort; print(ort.__version__, ort.get_available_providers())"
 ```
@@ -590,14 +597,39 @@ PyInstaller lock in a separate virtual environment:
 ```powershell
 python -m venv .venv-build
 .\.venv-build\Scripts\Activate.ps1
-python -m pip install -r requirements-build.lock.txt
+python -m pip install --upgrade pip==26.3
+python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+python -m pip install --require-hashes -r requirements-build.lock.txt
+python -m pip check
 ```
 
 For tests, lint and type checks, install the development profile:
 
 ```powershell
-python -m pip install -r requirements-dev.lock.txt
+python -m venv .venv-dev
+.\.venv-dev\Scripts\Activate.ps1
+python -m pip install --upgrade pip==26.3
+python -c "import pip; assert pip.__version__ == '26.3', f'Expected pip 26.3, got {pip.__version__}'"
+python -m pip install --require-hashes -r requirements-dev.lock.txt
+python -m pip check
 ```
+
+`pip==26.3` is installer tooling and is not added to SARA's shared runtime
+requirements. Verify locks and installed environments from the development
+environment, which includes pip-audit:
+
+```powershell
+python -m pip_audit -r requirements-cpu.lock.txt
+python -m pip_audit -r requirements-build.lock.txt
+python -m pip_audit -r requirements-dev.lock.txt
+python -m pip_audit --path .\.venv\Lib\site-packages
+python -m pip_audit --path .\.venv-build\Lib\site-packages
+python -m pip_audit --path .\.venv-dev\Lib\site-packages
+```
+
+The locks target Python 3.11.5+ on Windows x64. SoupSieve 4.1.1 or later
+contains the fixes for CVE-2026-126190, CVE-2026-126193 and
+CVE-2026-126191.
 
 GPU installation is currently blocked by upstream dependency metadata:
 `kokoro-onnx`, `faster-whisper` and `openwakeword` require the package named
@@ -671,6 +703,11 @@ models/
 └── voices-v1.0.bin
 ```
 
+Wake-word model setup is optional and separate from these TTS files. The
+small OpenWakeWord preprocessing assets are bundled for the Windows build,
+but this repository does not provide a custom `hey_sara.onnx` model. See
+[`BUILD.md`](./BUILD.md) for the model paths and setup-state behavior.
+
 ### 7. Start SARA
 
 ```powershell
@@ -686,7 +723,7 @@ deployed; actions that require the Windows backend are disabled in the preview.
 Appearance controls remain browser-local. No API credentials belong in the
 preview.
 
-From a clean checkout with Python 3.11, build the GUI bundle and preview into a
+From a clean checkout with Python 3.11.5+, build the GUI bundle and preview into a
 new directory, then deploy that directory to the existing Cloudflare Pages
 project (`sara-ai-preview`, Free plan):
 
@@ -733,10 +770,11 @@ python -m pytest tests/test_tool_router.py -v
 python -m pytest tests/test_api_surface.py -v
 ```
 
-Compile-check the project:
+Compile-check application and test source directories without recursively
+compiling a virtual environment:
 
 ```powershell
-python -m compileall -q .
+python -m compileall -q config.py main.py health_check.py logging_config.py sara tests bench
 ```
 
 Recommended static checks during development:
@@ -785,6 +823,12 @@ Depending on configuration and feature usage, SARA can communicate with:
 
 API credentials are intended to be supplied through environment variables rather than hard-coded in source files.
 
+The built-in server-side page fetch accepts only HTTP(S), rejects hostnames
+that resolve to non-public addresses, pins the validated destination address,
+and validates each redirect before connecting. This restriction applies to
+that page-fetch path; it is not a general network sandbox for all integrations
+or for URLs opened in the user's browser.
+
 ---
 
 ## 🧩 Extending SARA with Skills
@@ -816,7 +860,12 @@ SARA controls a real operating system, so the architecture treats tool execution
 
 ### Principle 1 — The model does not directly control the OS
 
-LLMs produce structured intent/tool requests. Python code performs the actual operation.
+LLMs can propose structured intent/tool requests, but Python code validates
+arguments and applies the application-side tool policy before a guarded
+execution. The reviewed tool tiers and confirmation path are implemented in
+`sara/core/security/`; untrusted external content is tracked as data. These
+controls reduce risk but are not a guarantee against every prompt-injection
+or authorization attack.
 
 ### Principle 2 — Prefer deterministic routing when possible
 
@@ -842,17 +891,18 @@ Subsystem boundaries, runtime state, errors, and background events should be dia
 
 ## 📊 Engineering Snapshot
 
-The current repository snapshot contains approximately:
+The repository working-tree snapshot was counted on 2026-11-13:
 
 | Metric | Current snapshot |
 |---|---:|
-| Python modules under `sara/` | 99 |
-| Automated test modules | 9 |
-| Python LOC under `sara/` | ~30.6K |
+| Python modules under `sara/` | 220 |
+| Python test modules under `tests/` | 223 |
+| Python LOC under `sara/` | 52,487 |
 | UI screenshots | 7 |
 | Main UI sections | 6 |
 
-These numbers are descriptive rather than performance claims; they will naturally change as the project evolves.
+These are inventory counts, not coverage or performance metrics; they will
+naturally change as the project evolves.
 
 ---
 
@@ -862,12 +912,23 @@ SARA is an actively developed portfolio project. Important current constraints i
 
 - Windows-first implementation; cross-platform support is not currently a production target.
 - CPU-only inference is supported but can be substantially slower than GPU-backed execution.
-- Wake-word handling is not yet based on a custom-trained production wake-word model.
+- A compatible custom wake-word model is optional and is not supplied by the repository. Without it, passive model-based wake detection is unavailable and the configured STT fallback behavior applies.
 - Some capabilities require third-party network services.
 - Full hardware validation is distinct from unit-test validation, especially for audio, GPU, and OS-specific integrations.
 - Semantic memory is optimized for a single-user desktop workload, not large-scale multi-user retrieval.
+- The CPU, build, and development locks require SoupSieve 4.1.1 or later, patched for CVE-2026-126190, CVE-2026-126193 and CVE-2026-126191, and setuptools 84.1.0 or later. The supported interpreter is Python >=3.11.5,<3.12. See [Dependency security](#dependency-security).
 
-For the active engineering backlog, see [`NEXT_STEPS.md`](./docs/NEXT_STEPS.md).
+### Dependency security
+
+SoupSieve is required transitively by BeautifulSoup, which SARA uses to parse
+fetched HTML and remove hidden page content. The CPU, build, and development
+profiles require patched SoupSieve >=4.1.1; Python 3.11.0–3.11.4 are
+unsupported because SoupSieve 4.1.1 requires Python >=3.11.5. All profiles
+require setuptools >=84.1.0 to address PYSEC-2026-3447 and
+GHSA-xmj3-9gf7-h52w. SARA uses BeautifulSoup tree
+traversal (`find`/`find_all`), not CSS selector APIs, and has no `NOCACHE`
+usage. This source-level observation does not replace dependency auditing.
+See the [security finding record](./docs/SECURITY_EXCEPTIONS.md).
 
 ---
 
@@ -895,9 +956,8 @@ The roadmap is intentionally focused on reliability, latency, and system integra
 
 - [`BUILD.md`](./BUILD.md) — Windows executable / packaging workflow
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — development and contribution guidance
-- [`CHANGELOG.md`](./CHANGELOG.md) — implementation history
-- [`NEXT_STEPS.md`](./docs/NEXT_STEPS.md) — active engineering backlog
-- [`PROJECT_MEMORY.md`](./docs/PROJECT_MEMORY.md) — project architecture and state reference
+- [`SECURITY_EXCEPTIONS.md`](./docs/SECURITY_EXCEPTIONS.md) — reviewed audit exceptions and open dependency findings
+- [`bench/README.md`](./bench/README.md) — benchmark inputs, metrics and output behavior
 
 ---
 

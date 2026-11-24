@@ -7,6 +7,7 @@ from ._shared import _ensure_windows
 import logging
 import re
 import platform
+import threading
 
 
 
@@ -16,6 +17,7 @@ from sara.core.com_thread import run_on_com_thread
 logger = logging.getLogger(__name__)
 
 _IS_WINDOWS = platform.system() == "Windows"
+_BRIGHTNESS_CONTROL_LOCK = threading.RLock()
 
 # PRODUCTION-AUDIT FIX: previously computed as os.path.join(os.getcwd(),
 # "sara_notes.txt"), which meant launching the app from a different
@@ -99,6 +101,57 @@ def adjust_volume(delta: int) -> str:
         return "Sorry, I couldn't adjust the volume right now."
 
 
+def _volume_endpoint_operation(operation, level=None, delta=None):
+    """Run one atomic endpoint read/write/readback on SARA's COM thread."""
+    _ensure_windows()
+    from ctypes import POINTER, cast
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+    def _work():
+        devices = AudioUtilities.GetSpeakers()
+        interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        volume = cast(interface, POINTER(IAudioEndpointVolume))
+        try:
+            current = volume.GetMasterVolumeLevelScalar()
+            if current is None:
+                raise RuntimeError("audio endpoint did not report its current volume")
+            previous = max(0, min(100, round(float(current) * 100)))
+            if operation == "get":
+                return previous, previous, previous
+            if operation == "set":
+                target = max(0, min(100, int(level)))
+            elif operation == "adjust":
+                target = max(0, min(100, previous + int(delta)))
+            else:
+                raise ValueError("unsupported volume operation")
+            volume.SetMasterVolumeLevelScalar(target / 100.0, None)
+            observed = volume.GetMasterVolumeLevelScalar()
+            if observed is None:
+                raise RuntimeError("audio endpoint did not report volume after the change")
+            actual = max(0, min(100, round(float(observed) * 100)))
+            return previous, target, actual
+        finally:
+            del volume, interface, devices
+
+    return run_on_com_thread(_work)
+
+
+def get_volume_level() -> int:
+    """Read the Windows master volume; unlike the legacy API, errors propagate."""
+    return _volume_endpoint_operation("get")[2]
+
+
+def set_volume_level_verified(level: int) -> tuple[int, int, int]:
+    """Set a clamped master-volume percentage and return prior/requested/read-back."""
+    return _volume_endpoint_operation("set", level=level)
+
+
+def adjust_volume_level_verified(delta: int) -> tuple[int, int, int]:
+    """Atomically adjust the current master volume and return prior/requested/read-back."""
+    return _volume_endpoint_operation("adjust", delta=delta)
+
+
 # ============================================================
 # BRIGHTNESS
 # ============================================================
@@ -116,6 +169,47 @@ def get_brightness_status() -> str:
     except Exception as e:
         logger.error(f"get_brightness_status failed: {e}")
         return "Sorry, I couldn't retrieve the brightness right now."
+
+
+def _brightness_readback(sbc) -> int:
+    values = run_on_com_thread(sbc.get_brightness)
+    value = values[0] if isinstance(values, (list, tuple)) else values
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RuntimeError("display provider did not return a numeric brightness")
+    return max(0, min(100, round(float(value))))
+
+
+def get_brightness_level() -> int:
+    """Read primary-display brightness; provider and unsupported-device errors propagate."""
+    import screen_brightness_control as sbc
+
+    with _BRIGHTNESS_CONTROL_LOCK:
+        return _brightness_readback(sbc)
+
+
+def _brightness_change(*, level=None, delta=None) -> tuple[int, int, int]:
+    import screen_brightness_control as sbc
+
+    with _BRIGHTNESS_CONTROL_LOCK:
+        previous = _brightness_readback(sbc)
+        target = (
+            max(0, min(100, int(level)))
+            if level is not None
+            else max(0, min(100, previous + int(delta)))
+        )
+        run_on_com_thread(lambda: sbc.set_brightness(target))
+        actual = _brightness_readback(sbc)
+        return previous, target, actual
+
+
+def set_brightness_level_verified(level: int) -> tuple[int, int, int]:
+    """Set brightness and return prior/requested/read-back percentages."""
+    return _brightness_change(level=level)
+
+
+def adjust_brightness_level_verified(delta: int) -> tuple[int, int, int]:
+    """Adjust brightness under a process lock and return prior/requested/read-back."""
+    return _brightness_change(delta=delta)
 
 
 def set_brightness(level: int) -> str:

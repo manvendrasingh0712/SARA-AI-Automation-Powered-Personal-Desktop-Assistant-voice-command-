@@ -20,6 +20,15 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HTML_PATH = os.path.join(BASE_DIR, "index.html")
 
 
+def _start_thread_if_open(thread, shutdown_requested, lifecycle_lock) -> bool:
+    """Make the final startup decision atomic with the window-close signal."""
+    with lifecycle_lock:
+        if shutdown_requested.is_set():
+            return False
+        thread.start()
+        return True
+
+
 def main():
     # Lazy import — avoids a circular dependency (main.py imports this
     # module's main() as its GUI entry point, so this module cannot import
@@ -46,8 +55,89 @@ def main():
     # dir(Api) se copy kiye hain, taaki JS bridge shape shuru se hi
     # Api jaisi ho. webview.start() ab bhi MAIN thread par hi chalta
     # hai (Windows requirement) -- sirf heavy init hata hai.
-    _boot = {"api": None, "db": None, "logic_thread": None, "error": None}
+    events._stop_event.clear()
+    events._manual_wake_event.clear()
+    _boot = {
+        "api": None, "core": None, "db": None,
+        "logic_thread": None, "logic_started": False, "error": None,
+    }
     _boot_ready = threading.Event()
+    _shutdown_requested = threading.Event()
+    _lifecycle_lock = threading.Lock()
+    _core_cleanup_lock = threading.Lock()
+    _core_cleanup_done = False
+    _api_cleanup_lock = threading.Lock()
+    _api_cleanup = {"done": False, "command_worker_stopped": True}
+
+    def _cleanup_api(api, timeout):
+        """Stop API-owned workers once, including when boot and main race cleanup."""
+        with _api_cleanup_lock:
+            if _api_cleanup["done"]:
+                return _api_cleanup["command_worker_stopped"]
+            _api_cleanup["done"] = True
+            try:
+                _api_cleanup["command_worker_stopped"] = api._shutdown_command_worker(
+                    timeout=timeout
+                )
+            except Exception as cleanup_error:
+                _api_cleanup["command_worker_stopped"] = False
+                print(
+                    "[shutdown] typed-command worker failed: "
+                    f"{type(cleanup_error).__name__}"
+                )
+            try:
+                api._pref_writer.stop(timeout=3.0)
+            except Exception as cleanup_error:
+                print(
+                    "[shutdown] preference writer failed: "
+                    f"{type(cleanup_error).__name__}"
+                )
+            return _api_cleanup["command_worker_stopped"]
+
+    def _cleanup_partial_core(core):
+        """Release services built successfully when the voice loop never took ownership."""
+        nonlocal _core_cleanup_done
+        if core is None:
+            return
+        with _core_cleanup_lock:
+            if _core_cleanup_done:
+                return
+            _core_cleanup_done = True
+
+        def _step(label, fn):
+            if not callable(fn):
+                return
+            try:
+                fn()
+            except Exception as cleanup_error:
+                print(f"[shutdown] {label} failed: {type(cleanup_error).__name__}")
+
+        api = _boot.get("api")
+        if api is not None:
+            _cleanup_api(api, timeout=3.0)
+
+        ears = getattr(core, "ears", None)
+        _step("microphone shutdown", getattr(ears, "close", None))
+        for attr, method in (
+            ("reminders", "shutdown"),
+            ("notes_memory", "close"),
+            ("tts", "shutdown"),
+            ("db_writer", "shutdown"),
+        ):
+            component = getattr(core, attr, None)
+            if component is None:
+                continue
+            if attr == "reminders":
+                # ReminderManager is created behind _Lazy. Never turn startup
+                # failure into an unbounded wait for its factory.
+                ready = getattr(component, "_ready", None)
+                if ready is not None and not ready.wait(timeout=2.0):
+                    print("[shutdown] reminders are still initializing; cleanup deferred")
+                    continue
+                if getattr(component, "_error", None) is not None:
+                    continue
+            _step(f"{attr}.{method}", getattr(component, method, None))
+        _step("database close", getattr(getattr(core, "db", None), "close", None))
 
     class _ApiProxy:
         """Boot ke dauraan real Api ki jagah. Method names Api class se
@@ -74,11 +164,20 @@ def main():
             return _proxied
 
     def _boot_heavy():
+        core = None
+        logic_thread = None
         try:
             # build_core_objects() ab CoreObjects (NamedTuple) return karta
             # hai -- positional unpacking ki jagah attribute access, taaki
             # field order badalne/badhne par silent mismatch kabhi na ho.
             co = sara_main.build_core_objects(_push)
+            core = co
+            _boot["core"] = co
+            _boot["db"] = co.db
+            if _shutdown_requested.is_set():
+                _boot["error"] = RuntimeError("window closed during startup")
+                _cleanup_partial_core(co)
+                return
             brain = co.brain
             tts = co.tts
             ears = co.ears
@@ -105,7 +204,13 @@ def main():
                 print(f"[startup sound error] {e}")
 
             # NEW: file-notification watcher (sara/orchestrator/notifications.py).
-            notifications.init_watcher(tts, _push, db)
+            try:
+                notifications.init_watcher(tts, _push, db)
+            except Exception as watcher_error:
+                print(
+                    "[startup] file-notification watcher unavailable "
+                    f"({type(watcher_error).__name__}); continuing"
+                )
 
             # CROSS-MODALITY FIX: wahi 4 shared dicts jo neeche run_sara_logic
             # thread ko bhi jaate hain -- keyword se pass kiye hain taaki
@@ -150,11 +255,15 @@ def main():
                 daemon=True,
                 name="SaraLogic",
             )
-            logic_thread.start()
-
             _boot["api"] = api
-            _boot["db"] = db
             _boot["logic_thread"] = logic_thread
+            if not _start_thread_if_open(
+                logic_thread, _shutdown_requested, _lifecycle_lock
+            ):
+                _boot["error"] = RuntimeError("window closed during startup")
+                _cleanup_partial_core(co)
+                return
+            _boot["logic_started"] = True
 
             # Ab hi Python-side API genuinely ready hai (pehle ye push
             # create_window ke turant baad, models load hone se pehle
@@ -164,6 +273,10 @@ def main():
         except Exception as e:
             print(f"[boot heavy error] {e}")
             _boot["error"] = e
+            if logic_thread is not None and logic_thread.is_alive():
+                events._stop_event.set()
+            elif core is not None:
+                _cleanup_partial_core(core)
             _push(
                 "backend_error",
                 "SARA could not finish initializing. Check the startup log and restart the app.",
@@ -202,31 +315,38 @@ def main():
     # window.pywebview.api never binds (see helpers.py hallucination-
     # filter comment / troubleshooting notes for the "preview mode, no
     # backend connected" symptom this surfaces).
-    webview.start(
-        debug=bool(getattr(sara_main.Config, "DEBUG_MODE", False)),
-        gui="edgechromium",
-        private_mode=False,
-    )
-    events._stop_event.set()
+    try:
+        webview.start(
+            debug=bool(getattr(sara_main.Config, "DEBUG_MODE", False)),
+            gui="edgechromium",
+            private_mode=False,
+        )
+    finally:
+        # A backend error during webview.start() is still a shutdown path.
+        # The lock also prevents the boot worker from starting SaraLogic
+        # after the window has already closed.
+        with _lifecycle_lock:
+            _shutdown_requested.set()
+            events._stop_event.set()
+            if _boot["api"] is None and _boot["error"] is None:
+                _boot["error"] = RuntimeError("window closed during startup")
+        _boot_ready.set()
+        boot_thread.join(timeout=5.0)
 
-    # Boot abhi complete nahi hua tha (ya fail ho gaya) to logic_thread
-    # kabhi bana hi nahi -- None-check karke safely skip.
-    logic_thread = _boot["logic_thread"]
-    if logic_thread is not None:
-        logic_thread.join(timeout=5.0)
+        logic_thread = _boot["logic_thread"]
+        if logic_thread is not None and logic_thread.is_alive():
+            logic_thread.join(timeout=5.0)
+
+        api = _boot["api"]
+        if not _boot["logic_started"] and not boot_thread.is_alive():
+            _cleanup_partial_core(_boot["core"])
 
     # NEW: clean teardown for the emergency-stop hotkey and the
     # notification watcher -- mirrors the existing pref-writer/db
     # teardown immediately below (each wrapped so one failing cleanup
     # step can never block the rest of shutdown).
-    try:
-        emergency_stop.unregister_emergency_stop()
-    except Exception as e:
-        print(f"[shutdown] unregister_emergency_stop failed: {e}")
-    try:
-        notifications.shutdown_watcher()
-    except Exception as e:
-        print(f"[shutdown] notifications watcher shutdown failed: {e}")
+        _safe_shutdown("emergency-stop hook", emergency_stop.unregister_emergency_stop)
+        _safe_shutdown("notification watcher", notifications.shutdown_watcher)
 
     # NEW: stop project-owned worker executors (planner + step-correction,
     # LLM tool-router, network-call) BEFORE the pref-writer flush and
@@ -234,39 +354,52 @@ def main():
     # force-killed, and ThreadPoolExecutor.shutdown() is idempotent so a
     # repeated shutdown is safe. Imports live inside each try so a missing
     # optional module can never block the rest of shutdown.
-    try:
-        from sara.core.planning import shutdown_planning_executors
-
-        shutdown_planning_executors(wait=False)
-    except Exception as e:
-        print(f"[shutdown] planning executors shutdown failed: {e}")
-    try:
-        from sara.core.tool_router import _shutdown_tool_call_executor
-
-        _shutdown_tool_call_executor()
-    except Exception as e:
-        print(f"[shutdown] tool-router executor shutdown failed: {e}")
-    try:
-        from sara.orchestrator.network_utils import _shutdown_network_executor
-
-        _shutdown_network_executor()
-    except Exception as e:
-        print(f"[shutdown] network executor shutdown failed: {e}")
+        _safe_shutdown("planning executors", _shutdown_planning_executors)
+        _safe_shutdown("tool-router executor", _shutdown_tool_router_executor)
+        _safe_shutdown("network executor", _shutdown_network_executor)
 
     # Flush any pending preference writes (e.g. a slider dragged right
     # before the window was closed) before the process exits. `api` tab
     # tak nahi bana agar boot complete nahi hua/fail hua -- None-check.
-    api = _boot["api"]
-    if api is not None:
-        api._pref_writer.stop(timeout=3.0)
+        api = _boot["api"]
+        command_thread_stopped = True
+        if api is not None:
+            command_thread_stopped = _cleanup_api(api, timeout=0.0)
 
     # BUGFIX: db was never closed on shutdown, so the WAL file could stay
     # unmerged/unflushed across an abrupt exit — this is what caused
     # user_name (and other preferences) to silently fail to persist
     # across restarts. Close it explicitly now (None-checked, same reason).
-    db = _boot["db"]
-    if db is not None:
-        try:
-            db.close()
-        except Exception as e:
-            print(f"[shutdown] db.close() failed: {e}")
+        db = _boot["db"]
+        logic_thread = _boot["logic_thread"]
+        logic_stopped = logic_thread is None or not logic_thread.is_alive()
+        boot_stopped = not boot_thread.is_alive()
+        if db is not None and command_thread_stopped and logic_stopped and boot_stopped:
+            _safe_shutdown("database", db.close)
+        elif db is not None:
+            print("[shutdown] database left open because an application worker is still active")
+
+
+def _safe_shutdown(label, callback):
+    try:
+        callback()
+    except Exception as exc:
+        print(f"[shutdown] {label} failed: {type(exc).__name__}")
+
+
+def _shutdown_planning_executors():
+    from sara.core.planning import shutdown_planning_executors
+
+    shutdown_planning_executors(wait=False)
+
+
+def _shutdown_tool_router_executor():
+    from sara.core.tool_router import _shutdown_tool_call_executor
+
+    _shutdown_tool_call_executor()
+
+
+def _shutdown_network_executor():
+    from sara.orchestrator.network_utils import _shutdown_network_executor
+
+    _shutdown_network_executor()

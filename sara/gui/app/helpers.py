@@ -138,11 +138,18 @@ def _fetch_weather_from_api() -> dict:
             aqi_value = aqi_raw["list"][0]["main"]["aqi"]  # OWM scale: 1-5
             result["aqi_label"] = _AQI_LABELS.get(aqi_value, "—")
         except Exception as e:
-            print(f"[weather] AQI fetch failed (non-fatal): {e}")
+            print(f"[weather] AQI fetch failed (non-fatal): {type(e).__name__}")
 
         return result
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        # urllib exceptions can include the full request URL, whose query
+        # contains the API key. Keep diagnostics useful without forwarding
+        # that URL or any provider response body.
+        print(f"[weather] request failed ({type(e).__name__})")
+        return {
+            "ok": False,
+            "error": "Weather request failed. Check network connectivity and API key configuration.",
+        }
 class _PrefWriter:
     """
     Single background worker that serializes all `db.set_preference`
@@ -218,7 +225,10 @@ class _PrefWriter:
                 try:
                     old_value = self._get_preference(key)
                 except Exception as e:
-                    print(f"[decision log error] could not read old value for {key}: {e}")
+                    print(
+                        "[decision log error] preference lookup failed "
+                        f"({type(e).__name__})"
+                    )
 
             try:
                 self._set_preference(key, value)
@@ -230,9 +240,12 @@ class _PrefWriter:
                         )
                         self._log_decision(key, old_value, value, reason, wait=False)
                     except Exception as e:
-                        print(f"[decision log error] {key}={value}: {e}")
+                        print(
+                            "[decision log error] decision record failed "
+                            f"({type(e).__name__})"
+                        )
             except Exception as e:
-                print(f"[pref write error] {key}={value}: {e}")
+                print(f"[pref write error] preference save failed ({type(e).__name__})")
                 # Genuine background persistence failures must not vanish into
                 # only a console print -- surface them to the frontend via the
                 # existing push/notification channel (same 'notification' event
@@ -246,7 +259,10 @@ class _PrefWriter:
                         f"Failed to save setting: {key}",
                     )
                 except Exception as e2:
-                    print(f"[pref write error] failed to notify frontend for {key}: {e2}")
+                    print(
+                        "[pref write error] failure notification could not be sent "
+                        f"({type(e2).__name__})"
+                    )
             finally:
                 self._q.task_done()
 

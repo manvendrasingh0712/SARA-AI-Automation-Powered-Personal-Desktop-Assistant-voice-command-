@@ -272,7 +272,14 @@ def _retry_via_tool_router(user_input: str, ctx: dict, brain) -> Optional[str]:
         if blocked is not None:
             return _guard_reply(ctx, blocked)
         fake_match = build_fake_match(tool_name, tool_args)
-        return tool_handler(fake_match, ctx)
+        from sara.core.conversation import execute_tracked
+
+        return execute_tracked(
+            ctx, mapped_intent,
+            lambda: tool_handler(fake_match, ctx),
+            validated_parameters=tool_args,
+            cancel_check=lambda: bool(getattr(ctx.get("cancel_event"), "is_set", lambda: False)()),
+        )
     except Exception as e:
         print(f"[ToolRouter] misfire-retry resolution failed: {e}")
         return None

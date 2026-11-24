@@ -70,13 +70,13 @@ def test_handler_replay_uses_approved_tool_and_arguments():
 
 
 def test_direct_match_replay_must_preserve_the_approved_arguments():
-    pending = make_pending("set_volume", match=MATCH, text="set volume five")
+    pending = make_pending("lock_pc", match=MATCH, text="lock pc")
     changed = SimpleNamespace(groups=lambda: ("6",))
     called = []
     assert replay(
         pending,
-        handlers={"set_volume": lambda *_: called.append(1)},
-        detect=lambda _text: ("set_volume", changed),
+        handlers={"lock_pc": lambda *_: called.append(1)},
+        detect=lambda _text: ("lock_pc", changed),
     ) is None
     assert called == []
 

@@ -38,7 +38,26 @@ def _h_list_todos(match, ctx):
     above.
     """
     pending_only = not (match and match.lastindex and match.group(1))
-    return _quick(ctx, system_tools.list_todos(pending_only=pending_only))
+    result = system_tools.list_todos(pending_only=pending_only)
+    state = ctx.get("context_state")
+    if isinstance(state, dict):
+        try:
+            from sara.core.conversation.context import get_context_manager
+            from sara.tools.system.files_notes import _read_todos
+            mgr = get_context_manager(state, sync_legacy_entities=False)
+            todos = _read_todos()
+            if pending_only:
+                todos = [t for t in todos if not t.get("done")]
+            ref_ids = []
+            for t in todos:
+                ref = mgr.remember_entity("todo_item", f"[{t.get('id')}] {t.get('text')}", source="list_todos")
+                if ref:
+                    ref_ids.append(ref.reference_id)
+            if ref_ids:
+                mgr.remember_reference_set("todo_items", ref_ids)
+        except Exception:
+            pass
+    return _quick(ctx, result)
 
 
 def _h_complete_todo(match, ctx):

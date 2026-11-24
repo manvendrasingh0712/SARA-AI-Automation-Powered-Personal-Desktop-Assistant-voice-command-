@@ -27,6 +27,8 @@ here unchanged, just re-organized internally by category:
 from .apps import open_application, close_application, restart_application
 from .audio_display import (
     set_volume, adjust_volume, get_brightness_status, set_brightness, adjust_brightness,
+    get_volume_level, set_volume_level_verified, adjust_volume_level_verified,
+    get_brightness_level, set_brightness_level_verified, adjust_brightness_level_verified,
 )
 from .power import (
     lock_pc, sleep_system, hibernate_system, log_off, shutdown_system,
@@ -39,7 +41,8 @@ from .window_mgmt import (
 )
 from .media_keys import (
     play_pause_media, pause_media, resume_media, media_action_for,
-    next_track, previous_track, stop_media,
+    next_track, previous_track, stop_media, get_current_media_playback_state,
+    set_current_media_playback_state,
 )
 from .shortcuts import (
     type_text, press_key, copy_selection, paste_clipboard, select_all, undo, redo,
@@ -50,6 +53,7 @@ from .connectivity import wifi_on, wifi_off, bluetooth_on, bluetooth_off, dark_m
 from .files_notes import (
     find_file,
     find_and_open_file,
+    find_files_matching,
     empty_recycle_bin,
     take_note,
     read_notes,
@@ -87,17 +91,20 @@ from .dispatch import SIMPLE_ACTIONS
 
 __all__ = [
     "open_application", "close_application", "restart_application", "set_volume", "adjust_volume",
+    "get_volume_level", "set_volume_level_verified", "adjust_volume_level_verified",
+    "get_brightness_level", "set_brightness_level_verified", "adjust_brightness_level_verified",
     "get_brightness_status", "set_brightness", "adjust_brightness", "lock_pc",
     "sleep_system", "hibernate_system", "log_off", "shutdown_system",
     "restart_system", "cancel_shutdown", "show_desktop", "minimize_all_windows",
     "restore_windows", "maximize_active_window", "minimize_active_window",
     "close_active_window", "snap_window_left", "snap_window_right", "switch_window",
-    "play_pause_media", "pause_media", "resume_media", "media_action_for", "next_track", "previous_track", "stop_media", "type_text",
+    "play_pause_media", "pause_media", "resume_media", "media_action_for", "next_track", "previous_track", "stop_media",
+    "get_current_media_playback_state", "set_current_media_playback_state", "type_text",
     "press_key", "copy_selection", "paste_clipboard", "select_all", "undo", "redo",
     "new_tab", "close_tab", "next_tab", "prev_tab", "reload_page", "zoom_in",
     "zoom_out", "zoom_reset", "scroll_up", "scroll_down", "scroll_top",
     "scroll_bottom", "wifi_on", "wifi_off", "bluetooth_on", "bluetooth_off",
-    "dark_mode", "light_mode", "find_file", "find_and_open_file", "empty_recycle_bin", "take_note",
+    "dark_mode", "light_mode", "find_file", "find_and_open_file", "find_files_matching", "empty_recycle_bin", "take_note",
     "read_notes", "clear_notes", "get_notes", "delete_note",
     "add_todo", "list_todos", "complete_todo", "delete_todo",
     "set_timer", "cancel_timer", "start_stopwatch", "lap_stopwatch", "stop_stopwatch",

@@ -68,6 +68,7 @@ from logging_config import setup_logging
 
 from config import Config
 from ollama_manager import OllamaManager
+from sara.core.python_compat import ensure_supported_python
 
 
 
@@ -316,6 +317,12 @@ __all__ = ["build_core_objects", "run_sara_logic", "_handle_command", "main"]
 
 
 def main() -> None:
+    try:
+        ensure_supported_python()
+    except RuntimeError as exc:
+        print(f"Unsupported Python version: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
     # Must be the very first thing — before logging setup, before any
     # heavy init. Second launch exits here, no partial init happens.
     if not _acquire_single_instance_lock():
